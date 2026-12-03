@@ -1,18 +1,23 @@
-# Rust / Cargo
-/target
-Cargo.lock
-
-# Node / Frontend
-node_modules/
-dist/
-*.tsbuildinfo
-
-# Tauri
-apps/desktop/src-tauri/target/
-apps/desktop/src-tauri/gen/
-
-# OS / Editor
+# OS files
 .DS_Store
 Thumbs.db
-*.log
+Desktop.ini
+
+# IDE & Editor
 .vscode/
+.idea/
+*.swp
+*~
+
+# Dependencies & Build artifacts
+node_modules/
+dist/
+dist-ssr/
+target/
+.build/
+.swiftpm/
+DerivedData/
+*.app/
+*.tsbuildinfo
+*.log
+Cargo.lock
