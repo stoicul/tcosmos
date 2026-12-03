@@ -1,0 +1,13 @@
+[package]
+name = "launch-planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+terminal-core.workspace = true
+environment.workspace = true
+diagnostics.workspace = true
+shell-adapters.workspace = true
+platform-windows.workspace = true
+serde.workspace = true

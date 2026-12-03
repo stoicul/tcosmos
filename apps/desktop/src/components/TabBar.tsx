@@ -1,0 +1,636 @@
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ChevronDown,
+  Columns,
+  CopyPlus,
+  Edit3,
+  Minus,
+  Pin,
+  Plus,
+  Rows,
+  Settings,
+  Sliders,
+  X,
+} from "lucide-react";
+import { shellShortBadge, type BackdropEffect } from "../bridge/types";
+import { getThemePreset, TERMINAL_THEME_LIST } from "../features/terminal/terminalRegistry";
+import { collectPaneIds } from "../features/workspaces/layoutTree";
+import { useAppStore } from "../stores/appStore";
+
+interface ContextMenuState {
+  tabId: string;
+  top: number;
+  left: number;
+}
+
+export const TabBar: React.FC = () => {
+  const workspaces = useAppStore((s) => s.workspaces);
+  const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
+  const profiles = useAppStore((s) => s.profiles);
+  const panes = useAppStore((s) => s.panes);
+  const settings = useAppStore((s) => s.settings);
+
+  const selectTab = useAppStore((s) => s.selectTab);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const closeOtherTabs = useAppStore((s) => s.closeOtherTabs);
+  const openNewTab = useAppStore((s) => s.openNewTab);
+  const duplicateTab = useAppStore((s) => s.duplicateTab);
+  const reorderTabs = useAppStore((s) => s.reorderTabs);
+  const togglePinTab = useAppStore((s) => s.togglePinTab);
+  const renameTab = useAppStore((s) => s.renameTab);
+  const setTabTheme = useAppStore((s) => s.setTabTheme);
+  const splitSpecificPane = useAppStore((s) => s.splitSpecificPane);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+  const setModal = useAppStore((s) => s.setModal);
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number }>({ top: 40, left: 100 });
+  const [selectedThemeForNewTab, setSelectedThemeForNewTab] = useState<string>("");
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
+
+  const triggerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const ws = workspaces.find((w) => w.id === activeWorkspaceId);
+  const tabs = ws?.tabs ?? [];
+
+  useEffect(() => {
+    if (!renamingId) return;
+    const raf = requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [renamingId]);
+
+  const startRenamingTab = (tabId: string, currentDisplayTitle: string) => {
+    setCtxMenu(null);
+    setMenuOpen(false);
+    setRenameText(currentDisplayTitle);
+    setRenamingId(tabId);
+  };
+
+  useEffect(() => {
+    if (!menuOpen && !ctxMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        menuOpen &&
+        menuRef.current &&
+        !menuRef.current.contains(target) &&
+        triggerBtnRef.current &&
+        !triggerBtnRef.current.contains(target)
+      ) {
+        setMenuOpen(false);
+      }
+      if (ctxMenu && ctxMenuRef.current && !ctxMenuRef.current.contains(target)) {
+        setCtxMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        setCtxMenu(null);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen, ctxMenu]);
+
+  const toggleMenu = () => {
+    setCtxMenu(null);
+    if (!menuOpen && triggerBtnRef.current) {
+      const rect = triggerBtnRef.current.getBoundingClientRect();
+      const menuWidth = 290;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 10));
+      const top = Math.min(rect.bottom + 6, window.innerHeight - 120);
+      setMenuPos({ top, left });
+    }
+    setMenuOpen((v) => !v);
+  };
+
+  const openTabContextMenu = (e: React.MouseEvent, tabId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMenuOpen(false);
+    const menuWidth = 330;
+    const estHeight = 450;
+    const left = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 10));
+    const top = Math.max(8, Math.min(e.clientY + 4, window.innerHeight - estHeight - 10));
+    setCtxMenu({ tabId, top, left });
+  };
+
+  const handleCloseTab = (tabId: string) => {
+    const tab = tabs.find((t) => t.tabId === tabId);
+    if (!tab) return;
+    const paneIds = collectPaneIds(tab.layout);
+    const hasRunning = paneIds.some((id) => panes[id]?.state === "running");
+    if (
+      settings.defaultClosePolicy === "alwaysConfirm" ||
+      (settings.defaultClosePolicy === "confirmIfActive" && hasRunning)
+    ) {
+      if (!window.confirm(`Close tab "${tab.title}" and terminate its active shell session(s)?`)) {
+        return;
+      }
+    }
+    void closeTab(tabId);
+  };
+
+  const ctxTab = ctxMenu ? tabs.find((t) => t.tabId === ctxMenu.tabId) ?? null : null;
+  const ctxPaneIds = ctxTab ? collectPaneIds(ctxTab.layout) : [];
+  const ctxFirstPane = ctxPaneIds[0] ? panes[ctxPaneIds[0]] : undefined;
+  const ctxCurrentTheme = ctxFirstPane?.theme ?? null;
+
+  return (
+    <div className="tabbar-strip">
+      <div className="tabbar" role="tablist" aria-label="Terminal Tabs">
+        {tabs.map((tab, idx) => {
+          const isActive = tab.tabId === ws?.activeTabId;
+          const paneIds = collectPaneIds(tab.layout);
+          const hasUnread = paneIds.some((id) => panes[id]?.unreadActivity);
+          const firstPane = panes[paneIds[0]];
+
+          return (
+            <div
+              key={tab.tabId}
+              role="tab"
+              aria-selected={isActive}
+              title="Left-click to select · Double-click to rename · Right-click for theme & terminal settings"
+              draggable
+              onDragStart={() => setDragIndex(idx)}
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={() => {
+                if (dragIndex !== null && dragIndex !== idx) {
+                  reorderTabs(dragIndex, idx);
+                }
+                setDragIndex(null);
+              }}
+              className={`tab-item ${isActive ? "active" : ""}`}
+              onClick={() => selectTab(tab.tabId)}
+              onContextMenu={(e) => openTabContextMenu(e, tab.tabId)}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                const curTitle = tab.customTitle
+                  ? tab.title
+                  : firstPane?.dynamicTitle || tab.title;
+                startRenamingTab(tab.tabId, curTitle);
+              }}
+            >
+              <span
+                className="tab-accent"
+                style={{ background: tab.color ?? "#38bdf8" }}
+              />
+              {tab.pinned && <Pin size={11} />}
+              {renamingId === tab.tabId ? (
+                <input
+                  ref={renameInputRef}
+                  value={renameText}
+                  onChange={(e) => setRenameText(e.target.value)}
+                  onBlur={() => {
+                    renameTab(tab.tabId, renameText);
+                    setRenamingId(null);
+                  }}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      renameTab(tab.tabId, renameText);
+                      setRenamingId(null);
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setRenamingId(null);
+                    }
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  style={{
+                    width: 120,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--accent)",
+                    borderRadius: 4,
+                    padding: "1px 5px",
+                    fontSize: 12,
+                  }}
+                />
+              ) : (
+                <span className="tab-title">
+                  {tab.customTitle ? tab.title : firstPane?.dynamicTitle || tab.title}
+                  {paneIds.length > 1 ? ` (${paneIds.length})` : ""}
+                </span>
+              )}
+              {hasUnread && <span className="tab-unread-dot" title="Unread output" />}
+              <button
+                className="btn-icon tab-action-btn"
+                style={{ padding: 2 }}
+                title="Duplicate tab (Ctrl+Shift+D)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void duplicateTab(tab.tabId);
+                }}
+              >
+                <CopyPlus size={11} />
+              </button>
+              {!tab.pinned && (
+                <button
+                  className="tab-close"
+                  aria-label={`Close ${tab.title}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCloseTab(tab.tabId);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          );
+        })}
+
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+          <button
+            className="btn-icon"
+            title="New tab (default profile)"
+            onClick={() => void openNewTab()}
+          >
+            <Plus size={14} />
+          </button>
+          <button
+            ref={triggerBtnRef}
+            className="btn-icon"
+            title="New tab with shell & color theme..."
+            onClick={toggleMenu}
+          >
+            <ChevronDown size={13} />
+          </button>
+        </div>
+      </div>
+
+      {/* Portaled New Tab Dropdown */}
+      {menuOpen &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="dropdown-menu portal-dropdown new-tab-menu"
+            style={{ top: menuPos.top, left: menuPos.left }}
+          >
+            <div className="dropdown-section-title">Color Profile</div>
+            <div className="new-tab-theme-select-row">
+              {(() => {
+                const preview = getThemePreset(selectedThemeForNewTab || settings.theme);
+                return (
+                  <span
+                    className="theme-dot-preview"
+                    style={{
+                      background: preview.swatchBg,
+                      color: preview.swatchFg,
+                      borderColor: preview.swatchAccent,
+                      width: 24,
+                      height: 22,
+                      fontSize: 10,
+                    }}
+                  >
+                    &gt;_
+                  </span>
+                );
+              })()}
+              <select
+                aria-label="New tab color profile"
+                value={selectedThemeForNewTab}
+                onChange={(e) => setSelectedThemeForNewTab(e.target.value)}
+                className="new-tab-theme-select"
+              >
+                <option value="">Default ({getThemePreset(settings.theme).label})</option>
+                <optgroup label="macOS Classic">
+                  {TERMINAL_THEME_LIST.filter((t) => t.group === "macOS Classic").map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Developer">
+                  {TERMINAL_THEME_LIST.filter((t) => t.group === "Developer").map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
+
+            <div className="dropdown-section-title" style={{ marginTop: 6 }}>
+              Launch Shell Tab
+            </div>
+            {profiles.map((p) => (
+              <button
+                key={p.id}
+                className="sidebar-item"
+                disabled={!p.available}
+                onClick={() => {
+                  setMenuOpen(false);
+                  void openNewTab(p.id, null, selectedThemeForNewTab || null);
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <span
+                    className="tab-accent"
+                    style={{ background: p.appearance.accentColor ?? "#38bdf8" }}
+                  />
+                  <span className="shell-badge">{shellShortBadge(p.shell)}</span>
+                  <span className="sidebar-item-label">{p.name}</span>
+                </span>
+              </button>
+            ))}
+
+            {ws?.activeTabId && (
+              <>
+                <div style={{ borderTop: "1px solid var(--border)", margin: "4px 0" }} />
+                <button
+                  className="sidebar-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void duplicateTab();
+                  }}
+                >
+                  <span className="sidebar-item-main">
+                    <CopyPlus size={13} />
+                    <span>Duplicate Active Tab</span>
+                  </span>
+                  <span className="kbd">Ctrl+Shift+D</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
+
+      {/* Portaled Right-Click Tab Context Menu */}
+      {ctxMenu &&
+        ctxTab &&
+        createPortal(
+          <div
+            ref={ctxMenuRef}
+            className="dropdown-menu portal-dropdown tab-context-menu"
+            style={{ top: ctxMenu.top, left: ctxMenu.left }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="dropdown-section-title">Tab Actions — {ctxTab.title}</div>
+
+            <div className="ctx-action-grid">
+              <button
+                className="sidebar-item"
+                onClick={() => {
+                  const curTitle = ctxTab.customTitle
+                    ? ctxTab.title
+                    : ctxFirstPane?.dynamicTitle || ctxTab.title;
+                  startRenamingTab(ctxTab.tabId, curTitle);
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <Edit3 size={12} />
+                  <span>Rename</span>
+                </span>
+              </button>
+              <button
+                className="sidebar-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  void duplicateTab(ctxTab.tabId);
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <CopyPlus size={12} />
+                  <span>Duplicate</span>
+                </span>
+              </button>
+              <button
+                className="sidebar-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  selectTab(ctxTab.tabId);
+                  if (ctxPaneIds[0]) {
+                    void splitSpecificPane(ctxPaneIds[0], "horizontal");
+                  }
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <Columns size={12} />
+                  <span>Split Right</span>
+                </span>
+              </button>
+              <button
+                className="sidebar-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  selectTab(ctxTab.tabId);
+                  if (ctxPaneIds[0]) {
+                    void splitSpecificPane(ctxPaneIds[0], "vertical");
+                  }
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <Rows size={12} />
+                  <span>Split Down</span>
+                </span>
+              </button>
+              <button
+                className="sidebar-item"
+                onClick={() => {
+                  togglePinTab(ctxTab.tabId);
+                  setCtxMenu(null);
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <Pin size={12} />
+                  <span>{ctxTab.pinned ? "Unpin Tab" : "Pin Tab"}</span>
+                </span>
+              </button>
+              {ctxFirstPane && (
+                <button
+                  className="sidebar-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    setModal({ kind: "profileEditor", profileId: ctxFirstPane.profileId });
+                  }}
+                >
+                  <span className="sidebar-item-main">
+                    <Sliders size={12} />
+                    <span>Edit Profile</span>
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <div className="ctx-sep" />
+            <div className="dropdown-section-title">Color Theme (This Tab)</div>
+            <div className="theme-swatch-picker">
+              <button
+                className={`theme-swatch-pill ${!ctxCurrentTheme ? "selected" : ""}`}
+                onClick={() => setTabTheme(ctxTab.tabId, null)}
+              >
+                <span>App Default</span>
+              </button>
+              {TERMINAL_THEME_LIST.map((t) => (
+                <button
+                  key={t.id}
+                  className={`theme-swatch-pill ${ctxCurrentTheme === t.id ? "selected" : ""}`}
+                  title={t.label}
+                  onClick={() => setTabTheme(ctxTab.tabId, t.id)}
+                >
+                  <span
+                    className="theme-dot-preview"
+                    style={{
+                      background: t.swatchBg,
+                      color: t.swatchFg,
+                      borderColor: t.swatchAccent,
+                    }}
+                  >
+                    A
+                  </span>
+                  <span>{t.label.replace(" (macOS)", "")}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="ctx-sep" />
+            <div className="dropdown-section-title">Terminal Window Settings</div>
+
+            <div className="ctx-settings-box">
+              <div className="ctx-setting-row">
+                <span>Font Size</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    className="btn-secondary"
+                    style={{ padding: "2px 6px" }}
+                    onClick={() =>
+                      void updateSettings({ fontSize: Math.max(10, settings.fontSize - 1) })
+                    }
+                  >
+                    <Minus size={11} />
+                  </button>
+                  <span className="mono" style={{ minWidth: 32, textAlign: "center" }}>
+                    {settings.fontSize}px
+                  </span>
+                  <button
+                    className="btn-secondary"
+                    style={{ padding: "2px 6px" }}
+                    onClick={() =>
+                      void updateSettings({ fontSize: Math.min(28, settings.fontSize + 1) })
+                    }
+                  >
+                    <Plus size={11} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="ctx-setting-row">
+                <span>
+                  Background Opacity <strong className="mono">{Math.round(settings.terminalOpacity * 100)}%</strong>
+                </span>
+                <input
+                  type="range"
+                  min={35}
+                  max={100}
+                  step={2}
+                  value={Math.round(settings.terminalOpacity * 100)}
+                  onChange={(e) =>
+                    void updateSettings({
+                      terminalOpacity: Number(e.target.value) / 100,
+                      appOpacity: 1.0,
+                    })
+                  }
+                  style={{ width: 120 }}
+                />
+              </div>
+
+              <div className="ctx-setting-row">
+                <span>Glass Backdrop</span>
+                <select
+                  value={settings.backdropEffect}
+                  onChange={(e) => {
+                    const effect = e.target.value as BackdropEffect;
+                    const patch: Partial<typeof settings> = {
+                      backdropEffect: effect,
+                      appOpacity: 1.0,
+                    };
+                    if (effect !== "none" && settings.terminalOpacity >= 0.99) {
+                      patch.terminalOpacity = 0.8;
+                    }
+                    void updateSettings(patch);
+                  }}
+                  style={{
+                    background: "var(--bg-root)",
+                    border: "1px solid var(--border-strong)",
+                    borderRadius: 5,
+                    padding: "2px 6px",
+                    fontSize: 11,
+                  }}
+                >
+                  <option value="none">None (Clear)</option>
+                  <option value="acrylic">Acrylic Blur</option>
+                  <option value="mica">Mica</option>
+                  <option value="tabbed">Tabbed</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="ctx-sep" />
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <button
+                className="sidebar-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  setModal({ kind: "settings" });
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <Settings size={12} />
+                  <span>All Terminal &amp; App Settings...</span>
+                </span>
+              </button>
+              {tabs.length > 1 && (
+                <button
+                  className="sidebar-item"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    void closeOtherTabs(ctxTab.tabId);
+                  }}
+                >
+                  <span className="sidebar-item-main">
+                    <X size={12} />
+                    <span>Close Other Tabs</span>
+                  </span>
+                </button>
+              )}
+              {!ctxTab.pinned && (
+                <button
+                  className="sidebar-item"
+                  style={{ color: "var(--danger)" }}
+                  onClick={() => {
+                    setCtxMenu(null);
+                    handleCloseTab(ctxTab.tabId);
+                  }}
+                >
+                  <span className="sidebar-item-main">
+                    <X size={12} />
+                    <span>Close Tab</span>
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+};

@@ -1,0 +1,1263 @@
+import { create } from "zustand";
+import { ipc } from "../bridge/ipc";
+import type {
+  AppSettings,
+  CwdState,
+  EnvironmentBaseMode,
+  JobCleanupCapability,
+  LaunchFailureReport,
+  PlatformCapabilities,
+  Profile,
+  RecoveryMode,
+  SessionEvent,
+  SessionState,
+  ShellKind,
+  SplitDirection,
+  Workspace,
+  WorkspacesDocument,
+  WorkspaceTab,
+} from "../bridge/types";
+import {
+  cloneLayoutWithFreshIds,
+  closePane,
+  collectPaneIds,
+  collectTerminalLeaves,
+  createTerminalLeaf,
+  findPaneLeaf,
+  makePaneId,
+  splitPane,
+  updatePaneCwd,
+  updatePaneProfile,
+  updatePaneTheme,
+  updateSplitRatio,
+} from "../features/workspaces/layoutTree";
+import { getThemePreset, terminalRegistry } from "../features/terminal/terminalRegistry";
+
+export type ActiveModal =
+  | { kind: "none" }
+  | { kind: "commandPalette" }
+  | { kind: "envInspector"; initialMode?: EnvironmentBaseMode; initialTab?: "vars" | "path" | "compare"; profileId?: string }
+  | { kind: "doctor" }
+  | { kind: "profileEditor"; profileId?: string | null }
+  | { kind: "settings" };
+
+export interface PaneRuntime {
+  paneId: string;
+  sessionId: string | null;
+  profileId: string;
+  profileName: string;
+  shell: ShellKind;
+  executable: string;
+  pid: number | null;
+  state: SessionState;
+  envMode: EnvironmentBaseMode;
+  cwd: CwdState | null;
+  jobCleanup: JobCleanupCapability;
+  exitCode: number | null;
+  warnings: string[];
+  failureReport: LaunchFailureReport | null;
+  unreadActivity: boolean;
+  dynamicTitle: string | null;
+  theme: string | null;
+  commandRunning?: boolean;
+  commandStartedAt?: number | null;
+  lastCommandExitCode?: number | null;
+  lastCommandDurationMs?: number | null;
+}
+
+interface AppStoreState {
+  initialized: boolean;
+  capabilities: PlatformCapabilities | null;
+  profiles: Profile[];
+  defaultProfileId: string | null;
+  settings: AppSettings;
+  workspaces: Workspace[];
+  activeWorkspaceId: string;
+  focusedPaneId: string | null;
+  panes: Record<string, PaneRuntime>;
+  focusMode: boolean;
+  modal: ActiveModal;
+  firstRunHintDismissed: boolean;
+
+  bootstrap: () => Promise<void>;
+  refreshProfiles: () => Promise<void>;
+  saveProfile: (profile: Profile, setAsDefault?: boolean) => Promise<void>;
+  deleteProfile: (profileId: string) => Promise<void>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+
+  createWorkspace: (name: string, defaultCwd?: string | null) => Promise<void>;
+  switchWorkspace: (workspaceId: string) => Promise<void>;
+  deleteWorkspace: (workspaceId: string) => Promise<void>;
+
+  openNewTab: (profileId?: string, cwd?: string | null, theme?: string | null) => Promise<void>;
+  duplicateTab: (tabId?: string) => Promise<void>;
+  selectTab: (tabId: string) => void;
+  closeTab: (tabId: string, force?: boolean) => Promise<void>;
+  closeOtherTabs: (keepTabId: string) => Promise<void>;
+  reorderTabs: (fromIndex: number, toIndex: number) => void;
+  togglePinTab: (tabId: string) => void;
+  renameTab: (tabId: string, title: string) => void;
+  setTabColor: (tabId: string, color: string | null) => void;
+  setTabTheme: (tabId: string, theme: string | null) => void;
+
+  splitActivePane: (direction: SplitDirection, profileId?: string, theme?: string | null) => Promise<void>;
+  splitSpecificPane: (paneId: string, direction: SplitDirection, profileId?: string, theme?: string | null) => Promise<void>;
+  closeSpecificPane: (paneId: string, force?: boolean) => Promise<void>;
+  resizeSplit: (splitId: string, ratio: number) => void;
+  focusPane: (paneId: string) => void;
+  setPaneTheme: (paneId: string, theme: string | null) => void;
+
+  startPaneSession: (
+    paneId: string,
+    opts?: {
+      profileId?: string;
+      cwd?: string | null;
+      envMode?: EnvironmentBaseMode | null;
+      recoveryMode?: RecoveryMode | null;
+      cols?: number;
+      rows?: number;
+    },
+  ) => Promise<void>;
+  retryPaneWithRecovery: (paneId: string, mode: RecoveryMode) => Promise<void>;
+
+  setModal: (modal: ActiveModal) => void;
+  toggleSidebar: () => void;
+  toggleFocusMode: () => void;
+  dismissFirstRunHint: () => void;
+  persistWorkspaces: () => Promise<void>;
+  syncLiveCwdsAndPersist: () => Promise<void>;
+}
+
+const DEFAULT_SETTINGS: AppSettings = {
+  schemaVersion: 1,
+  theme: "midnight-slate",
+  fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
+  fontSize: 14,
+  lineHeight: 1.25,
+  scrollbackLines: 10000,
+  rendererMode: "auto",
+  copyOnSelect: false,
+  confirmMultilinePaste: true,
+  restoreWorkspaceOnStart: true,
+  showSidebar: false,
+  showShellSyntaxHints: false,
+  defaultClosePolicy: "confirmIfActive",
+  appOpacity: 1.0,
+  terminalOpacity: 0.92,
+  translucentChrome: true,
+  backdropEffect: "none",
+  shellIntegrationEnabled: true,
+};
+
+function makeTabId(): string {
+  return `tab-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function makeWorkspaceId(): string {
+  return `ws-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  initialized: false,
+  capabilities: null,
+  profiles: [],
+  defaultProfileId: null,
+  settings: DEFAULT_SETTINGS,
+  workspaces: [],
+  activeWorkspaceId: "",
+  focusedPaneId: null,
+  panes: {},
+  focusMode: false,
+  modal: { kind: "none" },
+  firstRunHintDismissed: false,
+
+  async bootstrap() {
+    if (get().initialized) return;
+    const [caps, profRes, loadedSettings, loadedWs] = await Promise.all([
+      ipc.capabilities(),
+      ipc.profilesList(),
+      ipc.settingsLoad(),
+      ipc.workspacesLoad(),
+    ]);
+
+    const profiles = profRes.profiles;
+    const defaultProfileId =
+      profRes.defaultProfileId ??
+      profiles.find((p) => p.available)?.id ??
+      profiles[0]?.id ??
+      null;
+
+    let workspaces = loadedWs.workspaces;
+    let activeWorkspaceId = loadedWs.activeWorkspaceId ?? workspaces[0]?.id ?? "";
+
+    if (workspaces.length === 0) {
+      const wsId = makeWorkspaceId();
+      workspaces = [
+        {
+          id: wsId,
+          name: "Default Workspace",
+          defaultCwd: null,
+          defaultProfileId,
+          tabs: [],
+          activeTabId: null,
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+      activeWorkspaceId = wsId;
+    }
+
+    const mergedSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      ...loadedSettings,
+    };
+
+    // Hydrate runtime metadata entries for all restored panes across saved workspaces
+    const hydratedPanes: Record<string, PaneRuntime> = {};
+    if (mergedSettings.restoreWorkspaceOnStart) {
+      for (const wsItem of workspaces) {
+        for (const tab of wsItem.tabs) {
+          for (const leaf of collectTerminalLeaves(tab.layout)) {
+            const prof = profiles.find((p) => p.id === leaf.profileId);
+            hydratedPanes[leaf.paneId] = {
+              paneId: leaf.paneId,
+              sessionId: null,
+              profileId: leaf.profileId,
+              profileName: prof?.name ?? leaf.profileId,
+              shell: prof?.shell ?? "custom",
+              executable: prof?.discoveredPath ?? "",
+              pid: null,
+              state: "created",
+              envMode: prof?.environment.base ?? "inherit",
+              cwd: leaf.cwd
+                ? {
+                    directory: { kind: "windowsPath", path: leaf.cwd },
+                    source: "launchDirectory",
+                    confidence: "lastKnown",
+                    updatedAt: new Date().toISOString(),
+                  }
+                : null,
+              jobCleanup: "notApplicable",
+              exitCode: null,
+              warnings: [],
+              failureReport: null,
+              unreadActivity: false,
+              dynamicTitle: null,
+              theme: leaf.theme ?? null,
+            };
+          }
+        }
+      }
+    }
+
+    set({
+      initialized: true,
+      capabilities: caps,
+      profiles,
+      defaultProfileId,
+      settings: mergedSettings,
+      workspaces,
+      activeWorkspaceId,
+      panes: hydratedPanes,
+    });
+
+    void ipc.windowSetAppearance(mergedSettings.appOpacity, mergedSettings.backdropEffect);
+
+    const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
+    if (activeWs && activeWs.tabs.length > 0 && mergedSettings.restoreWorkspaceOnStart) {
+      const firstTab =
+        activeWs.tabs.find((t) => t.tabId === activeWs.activeTabId) ?? activeWs.tabs[0];
+      const paneIds = collectPaneIds(firstTab.layout);
+      if (paneIds[0]) {
+        set({ focusedPaneId: paneIds[0] });
+      }
+    } else if (defaultProfileId) {
+      if (activeWs && activeWs.tabs.length > 0 && !mergedSettings.restoreWorkspaceOnStart) {
+        set((s) => ({
+          workspaces: s.workspaces.map((w) =>
+            w.id === activeWs.id ? { ...w, tabs: [], activeTabId: null } : w,
+          ),
+        }));
+      }
+      await get().openNewTab(defaultProfileId);
+    }
+  },
+
+  async refreshProfiles() {
+    const res = await ipc.profilesRefresh();
+    set({
+      profiles: res.profiles,
+      defaultProfileId: res.defaultProfileId ?? get().defaultProfileId,
+    });
+  },
+
+  async saveProfile(profile, setAsDefault) {
+    const res = await ipc.profilesSave(profile, setAsDefault);
+    set({
+      profiles: res.profiles,
+      defaultProfileId: res.defaultProfileId ?? get().defaultProfileId,
+    });
+  },
+
+  async deleteProfile(profileId) {
+    const res = await ipc.profilesDelete(profileId);
+    set({
+      profiles: res.profiles,
+      defaultProfileId: res.defaultProfileId ?? get().defaultProfileId,
+    });
+  },
+
+  async updateSettings(patch) {
+    const prev = get().settings;
+    const next = { ...prev, ...patch };
+    set({ settings: next });
+    terminalRegistry.applySettings(next);
+    if (
+      patch.appOpacity !== undefined ||
+      patch.backdropEffect !== undefined
+    ) {
+      void ipc.windowSetAppearance(next.appOpacity, next.backdropEffect);
+    }
+    await ipc.settingsSave(next);
+  },
+
+  async createWorkspace(name, defaultCwd) {
+    const wsId = makeWorkspaceId();
+    const ws: Workspace = {
+      id: wsId,
+      name: name.trim() || "Workspace",
+      defaultCwd: defaultCwd ?? null,
+      defaultProfileId: get().defaultProfileId,
+      tabs: [],
+      activeTabId: null,
+      updatedAt: new Date().toISOString(),
+    };
+    set((s) => ({
+      workspaces: [...s.workspaces, ws],
+      activeWorkspaceId: wsId,
+    }));
+    await get().openNewTab(ws.defaultProfileId ?? undefined, ws.defaultCwd);
+    await get().persistWorkspaces();
+  },
+
+  async switchWorkspace(workspaceId) {
+    const target = get().workspaces.find((w) => w.id === workspaceId);
+    if (!target) return;
+    set({ activeWorkspaceId: workspaceId });
+    if (target.tabs.length === 0) {
+      await get().openNewTab(target.defaultProfileId ?? undefined, target.defaultCwd);
+    } else {
+      const tab = target.tabs.find((t) => t.tabId === target.activeTabId) ?? target.tabs[0];
+      const paneIds = collectPaneIds(tab.layout);
+      set({ focusedPaneId: paneIds[0] ?? null });
+    }
+    await get().persistWorkspaces();
+  },
+
+  async deleteWorkspace(workspaceId) {
+    const state = get();
+    if (state.workspaces.length <= 1) return;
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    if (ws) {
+      for (const tab of ws.tabs) {
+        for (const pid of collectPaneIds(tab.layout)) {
+          const rt = state.panes[pid];
+          if (rt?.sessionId) {
+            await ipc.sessionsClose(rt.sessionId, "graceful");
+          }
+          terminalRegistry.dispose(pid);
+        }
+      }
+    }
+    const remaining = state.workspaces.filter((w) => w.id !== workspaceId);
+    const nextActive =
+      state.activeWorkspaceId === workspaceId ? remaining[0].id : state.activeWorkspaceId;
+    set({ workspaces: remaining, activeWorkspaceId: nextActive });
+    await get().persistWorkspaces();
+  },
+
+  async openNewTab(profileIdArg, cwdArg, themeArg) {
+    const state = get();
+    const profileId =
+      profileIdArg ??
+      state.defaultProfileId ??
+      state.profiles.find((p) => p.available)?.id ??
+      state.profiles[0]?.id;
+    if (!profileId) return;
+
+    const profile = state.profiles.find((p) => p.id === profileId);
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    if (!ws) return;
+
+    // Inherit focused pane's CWD if compatible and no explicit cwd requested (Section 9).
+    let inheritedCwd = cwdArg ?? ws.defaultCwd ?? null;
+    if (!inheritedCwd && state.focusedPaneId) {
+      const curPane = state.panes[state.focusedPaneId];
+      if (curPane?.cwd?.directory.kind === "windowsPath") {
+        inheritedCwd = curPane.cwd.directory.path;
+      }
+    }
+
+    const effectiveTheme =
+      themeArg ??
+      (profile?.appearance.theme && profile.appearance.theme !== "default"
+        ? profile.appearance.theme
+        : null);
+    const themeSwatch = effectiveTheme ? getThemePreset(effectiveTheme).swatchAccent : null;
+
+    const paneId = makePaneId();
+    const tabId = makeTabId();
+    const newTab: WorkspaceTab = {
+      tabId,
+      title: profile?.name ?? "Terminal",
+      color: themeSwatch ?? profile?.appearance.accentColor ?? null,
+      pinned: false,
+      layout: createTerminalLeaf(profileId, inheritedCwd, paneId, effectiveTheme),
+    };
+
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === ws.id
+          ? {
+              ...w,
+              tabs: [...w.tabs, newTab],
+              activeTabId: tabId,
+              updatedAt: new Date().toISOString(),
+            }
+          : w,
+      ),
+      focusedPaneId: paneId,
+      panes: {
+        ...s.panes,
+        [paneId]: {
+          paneId,
+          sessionId: null,
+          profileId,
+          profileName: profile?.name ?? profileId,
+          shell: profile?.shell ?? "custom",
+          executable: profile?.discoveredPath ?? "",
+          pid: null,
+          state: "created",
+          envMode: profile?.environment.base ?? "inherit",
+          cwd: null,
+          jobCleanup: "notApplicable",
+          exitCode: null,
+          warnings: [],
+          failureReport: null,
+          unreadActivity: false,
+          dynamicTitle: null,
+          theme: effectiveTheme,
+        },
+      },
+    }));
+
+    void get().persistWorkspaces();
+  },
+
+  async duplicateTab(tabIdArg) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    if (!ws) return;
+    const sourceTabId = tabIdArg ?? ws.activeTabId;
+    const sourceIndex = ws.tabs.findIndex((t) => t.tabId === sourceTabId);
+    if (sourceIndex < 0) return;
+    const sourceTab = ws.tabs[sourceIndex];
+
+    const { tree, paneMapping } = cloneLayoutWithFreshIds(sourceTab.layout, (oldPaneId) => {
+      const rt = state.panes[oldPaneId];
+      if (rt?.cwd?.directory.kind === "windowsPath") {
+        return rt.cwd.directory.path;
+      }
+      return undefined;
+    });
+
+    const newTabId = makeTabId();
+    const dupTab: WorkspaceTab = {
+      tabId: newTabId,
+      title: sourceTab.title,
+      customTitle: sourceTab.customTitle,
+      color: sourceTab.color ?? null,
+      pinned: false,
+      layout: tree,
+    };
+
+    const nextTabs = [...ws.tabs];
+    nextTabs.splice(sourceIndex + 1, 0, dupTab);
+
+    const newPanes: Record<string, PaneRuntime> = { ...state.panes };
+    for (const item of paneMapping) {
+      const profile = state.profiles.find((p) => p.id === item.profileId);
+      const sourceRt = state.panes[item.oldPaneId];
+      const theme = item.theme ?? sourceRt?.theme ?? null;
+      newPanes[item.newPaneId] = {
+        paneId: item.newPaneId,
+        sessionId: null,
+        profileId: item.profileId,
+        profileName: profile?.name ?? item.profileId,
+        shell: profile?.shell ?? "custom",
+        executable: profile?.discoveredPath ?? "",
+        pid: null,
+        state: "created",
+        envMode: sourceRt?.envMode ?? profile?.environment.base ?? "inherit",
+        cwd: null,
+        jobCleanup: "notApplicable",
+        exitCode: null,
+        warnings: [],
+        failureReport: null,
+        unreadActivity: false,
+        dynamicTitle: null,
+        theme,
+      };
+    }
+
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === ws.id
+          ? {
+              ...w,
+              tabs: nextTabs,
+              activeTabId: newTabId,
+              updatedAt: new Date().toISOString(),
+            }
+          : w,
+      ),
+      focusedPaneId: paneMapping[0]?.newPaneId ?? s.focusedPaneId,
+      panes: newPanes,
+    }));
+
+    void get().persistWorkspaces();
+  },
+
+  selectTab(tabId) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const tab = ws?.tabs.find((t) => t.tabId === tabId);
+    if (!ws || !tab) return;
+
+    const paneIds = collectPaneIds(tab.layout);
+    const nextFocus = paneIds[0] ?? null;
+
+    set((s) => {
+      const updatedPanes = { ...s.panes };
+      for (const pid of paneIds) {
+        if (updatedPanes[pid]) {
+          updatedPanes[pid] = { ...updatedPanes[pid], unreadActivity: false };
+        }
+      }
+      return {
+        workspaces: s.workspaces.map((w) =>
+          w.id === ws.id ? { ...w, activeTabId: tabId } : w,
+        ),
+        focusedPaneId: nextFocus,
+        panes: updatedPanes,
+      };
+    });
+
+    if (nextFocus) {
+      setTimeout(() => {
+        terminalRegistry.fit(nextFocus);
+        terminalRegistry.focus(nextFocus);
+      }, 20);
+    }
+    void get().persistWorkspaces();
+  },
+
+  async closeTab(tabId, force = false) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const tab = ws?.tabs.find((t) => t.tabId === tabId);
+    if (!ws || !tab) return;
+
+    const paneIds = collectPaneIds(tab.layout);
+    for (const pid of paneIds) {
+      const rt = state.panes[pid];
+      if (rt?.sessionId) {
+        await ipc.sessionsClose(rt.sessionId, force ? "force" : "graceful");
+      }
+      terminalRegistry.dispose(pid);
+    }
+
+    const idx = ws.tabs.findIndex((t) => t.tabId === tabId);
+    const remainingTabs = ws.tabs.filter((t) => t.tabId !== tabId);
+    const nextActiveTab =
+      ws.activeTabId === tabId
+        ? remainingTabs[Math.max(0, idx - 1)]?.tabId ?? remainingTabs[0]?.tabId ?? null
+        : ws.activeTabId;
+    const nextTabObj = remainingTabs.find((t) => t.tabId === nextActiveTab);
+    const nextFocusedPane = nextTabObj ? collectPaneIds(nextTabObj.layout)[0] ?? null : null;
+
+    set((s) => {
+      const nextPanes = { ...s.panes };
+      for (const pid of paneIds) {
+        delete nextPanes[pid];
+      }
+      return {
+        workspaces: s.workspaces.map((w) =>
+          w.id === ws.id
+            ? {
+                ...w,
+                tabs: remainingTabs,
+                activeTabId: nextActiveTab,
+                updatedAt: new Date().toISOString(),
+              }
+            : w,
+        ),
+        focusedPaneId: nextFocusedPane,
+        panes: nextPanes,
+      };
+    });
+
+    void get().persistWorkspaces();
+  },
+
+  async closeOtherTabs(keepTabId) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    if (!ws) return;
+    const toClose = ws.tabs.filter((t) => t.tabId !== keepTabId && !t.pinned);
+    for (const tab of toClose) {
+      await get().closeTab(tab.tabId);
+    }
+    get().selectTab(keepTabId);
+  },
+
+  reorderTabs(fromIndex, toIndex) {
+    set((s) => ({
+      workspaces: s.workspaces.map((w) => {
+        if (w.id !== s.activeWorkspaceId) return w;
+        const copy = [...w.tabs];
+        if (fromIndex < 0 || fromIndex >= copy.length || toIndex < 0 || toIndex >= copy.length) {
+          return w;
+        }
+        const [moved] = copy.splice(fromIndex, 1);
+        copy.splice(toIndex, 0, moved);
+        return { ...w, tabs: copy, updatedAt: new Date().toISOString() };
+      }),
+    }));
+    void get().persistWorkspaces();
+  },
+
+  togglePinTab(tabId) {
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === s.activeWorkspaceId
+          ? {
+              ...w,
+              tabs: w.tabs.map((t) => (t.tabId === tabId ? { ...t, pinned: !t.pinned } : t)),
+            }
+          : w,
+      ),
+    }));
+    void get().persistWorkspaces();
+  },
+
+  renameTab(tabId, title) {
+    const cleaned = title.trim();
+    if (!cleaned) return;
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === s.activeWorkspaceId
+          ? {
+              ...w,
+              tabs: w.tabs.map((t) =>
+                t.tabId === tabId ? { ...t, title: cleaned, customTitle: true } : t,
+              ),
+              updatedAt: new Date().toISOString(),
+            }
+          : w,
+      ),
+    }));
+    void get().persistWorkspaces();
+  },
+
+  setTabColor(tabId, color) {
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === s.activeWorkspaceId
+          ? {
+              ...w,
+              tabs: w.tabs.map((t) => (t.tabId === tabId ? { ...t, color } : t)),
+            }
+          : w,
+      ),
+    }));
+    void get().persistWorkspaces();
+  },
+
+  setTabTheme(tabId, theme) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const tab = ws?.tabs.find((t) => t.tabId === tabId);
+    if (!tab) return;
+    const paneIds = collectPaneIds(tab.layout);
+    for (const pid of paneIds) {
+      get().setPaneTheme(pid, theme);
+    }
+  },
+
+  async splitActivePane(direction, profileIdArg, themeArg) {
+    const paneId = get().focusedPaneId;
+    if (!paneId) return;
+    await get().splitSpecificPane(paneId, direction, profileIdArg, themeArg);
+  },
+
+  async splitSpecificPane(paneId, direction, profileIdArg, themeArg) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const activeTab = ws?.tabs.find((t) => t.tabId === ws.activeTabId);
+    if (!ws || !activeTab) return;
+
+    const existingPane = state.panes[paneId];
+    const profileId =
+      profileIdArg ?? existingPane?.profileId ?? state.defaultProfileId ?? state.profiles[0]?.id;
+    if (!profileId) return;
+    const profile = state.profiles.find((p) => p.id === profileId);
+
+    const inheritedCwd =
+      existingPane?.cwd?.directory.kind === "windowsPath"
+        ? existingPane.cwd.directory.path
+        : ws.defaultCwd ?? null;
+
+    const effectiveTheme =
+      themeArg !== undefined
+        ? themeArg
+        : existingPane?.theme ??
+          (profile?.appearance.theme && profile.appearance.theme !== "default"
+            ? profile.appearance.theme
+            : null);
+
+    const { tree, newPaneId } = splitPane(
+      activeTab.layout,
+      paneId,
+      direction,
+      profileId,
+      inheritedCwd,
+      effectiveTheme,
+    );
+    if (!newPaneId) return;
+
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === ws.id
+          ? {
+              ...w,
+              tabs: w.tabs.map((t) => (t.tabId === activeTab.tabId ? { ...t, layout: tree } : t)),
+              updatedAt: new Date().toISOString(),
+            }
+          : w,
+      ),
+      focusedPaneId: newPaneId,
+      panes: {
+        ...s.panes,
+        [newPaneId]: {
+          paneId: newPaneId,
+          sessionId: null,
+          profileId,
+          profileName: profile?.name ?? profileId,
+          shell: profile?.shell ?? "custom",
+          executable: profile?.discoveredPath ?? "",
+          pid: null,
+          state: "created",
+          envMode: profile?.environment.base ?? "inherit",
+          cwd: null,
+          jobCleanup: "notApplicable",
+          exitCode: null,
+          warnings: [],
+          failureReport: null,
+          unreadActivity: false,
+          dynamicTitle: null,
+          theme: effectiveTheme,
+        },
+      },
+    }));
+
+    void get().persistWorkspaces();
+  },
+
+  async closeSpecificPane(paneId, force = false) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    if (!ws) return;
+    const ownerTab = ws.tabs.find((t) => collectPaneIds(t.layout).includes(paneId));
+    if (!ownerTab) return;
+
+    const rt = state.panes[paneId];
+    if (rt?.sessionId) {
+      await ipc.sessionsClose(rt.sessionId, force ? "force" : "graceful");
+    }
+    terminalRegistry.dispose(paneId);
+
+    const nextTree = closePane(ownerTab.layout, paneId);
+    if (!nextTree) {
+      await get().closeTab(ownerTab.tabId, force);
+      return;
+    }
+
+    const remainingPanes = collectPaneIds(nextTree);
+    set((s) => {
+      const nextPanes = { ...s.panes };
+      delete nextPanes[paneId];
+      return {
+        workspaces: s.workspaces.map((w) =>
+          w.id === ws.id
+            ? {
+                ...w,
+                tabs: w.tabs.map((t) =>
+                  t.tabId === ownerTab.tabId ? { ...t, layout: nextTree } : t,
+                ),
+                updatedAt: new Date().toISOString(),
+              }
+            : w,
+        ),
+        focusedPaneId:
+          s.focusedPaneId === paneId ? remainingPanes[0] ?? null : s.focusedPaneId,
+        panes: nextPanes,
+      };
+    });
+
+    void get().persistWorkspaces();
+  },
+
+  resizeSplit(splitId, ratio) {
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === s.activeWorkspaceId
+          ? {
+              ...w,
+              tabs: w.tabs.map((t) =>
+                t.tabId === w.activeTabId
+                  ? { ...t, layout: updateSplitRatio(t.layout, splitId, ratio) }
+                  : t,
+              ),
+            }
+          : w,
+      ),
+    }));
+  },
+
+  focusPane(paneId) {
+    set((s) => ({
+      focusedPaneId: paneId,
+      panes: s.panes[paneId]
+        ? { ...s.panes, [paneId]: { ...s.panes[paneId], unreadActivity: false } }
+        : s.panes,
+    }));
+    terminalRegistry.focus(paneId);
+  },
+
+  setPaneTheme(paneId, theme) {
+    const settings = get().settings;
+    terminalRegistry.applyPaneTheme(paneId, theme, settings);
+    const swatchColor = theme ? getThemePreset(theme).swatchAccent : null;
+    set((s) => ({
+      panes: s.panes[paneId]
+        ? { ...s.panes, [paneId]: { ...s.panes[paneId], theme } }
+        : s.panes,
+      workspaces: s.workspaces.map((w) =>
+        w.id === s.activeWorkspaceId
+          ? {
+              ...w,
+              tabs: w.tabs.map((t) => {
+                const contains = collectPaneIds(t.layout).includes(paneId);
+                return {
+                  ...t,
+                  color: contains && swatchColor ? swatchColor : t.color,
+                  layout: updatePaneTheme(t.layout, paneId, theme),
+                };
+              }),
+            }
+          : w,
+      ),
+    }));
+    void get().persistWorkspaces();
+  },
+
+  async startPaneSession(paneId, opts = {}) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const leaf = ws?.tabs
+      .map((t) => findPaneLeaf(t.layout, paneId))
+      .find((l) => l !== null);
+
+    const profileId = opts.profileId ?? leaf?.profileId ?? state.panes[paneId]?.profileId ?? state.defaultProfileId;
+    if (!profileId) return;
+    const profile = state.profiles.find((p) => p.id === profileId);
+
+    // Close any prior session bound to this pane before starting a fresh one.
+    const prevSessionId = state.panes[paneId]?.sessionId;
+    if (prevSessionId) {
+      await ipc.sessionsClose(prevSessionId, "graceful");
+      terminalRegistry.bindSession(paneId, null);
+    }
+
+    const preservedTheme = leaf?.theme ?? state.panes[paneId]?.theme ?? null;
+
+    set((s) => ({
+      panes: {
+        ...s.panes,
+        [paneId]: {
+          paneId,
+          sessionId: null,
+          profileId,
+          profileName: profile?.name ?? profileId,
+          shell: profile?.shell ?? "custom",
+          executable: profile?.discoveredPath ?? "",
+          pid: null,
+          state: "starting",
+          envMode: opts.envMode ?? profile?.environment.base ?? "inherit",
+          cwd: null,
+          jobCleanup: "notApplicable",
+          exitCode: null,
+          warnings: [],
+          failureReport: null,
+          unreadActivity: false,
+          dynamicTitle: null,
+          theme: preservedTheme,
+        },
+      },
+    }));
+
+    const outcome = await ipc.sessionsCreate(
+      {
+        profileId,
+        cwd: opts.cwd ?? leaf?.cwd ?? null,
+        envMode: opts.envMode ?? null,
+        recoveryMode: opts.recoveryMode ?? null,
+        cols: opts.cols ?? 120,
+        rows: opts.rows ?? 30,
+      },
+      (ev: SessionEvent) => {
+        handleSessionEvent(paneId, ev, get, set);
+      },
+    );
+
+    if (outcome.status === "started") {
+      const sInfo = outcome.session;
+      terminalRegistry.bindSession(paneId, sInfo.sessionId);
+      set((s) => ({
+        panes: {
+          ...s.panes,
+          [paneId]: {
+            ...(s.panes[paneId] ?? {}),
+            paneId,
+            sessionId: sInfo.sessionId,
+            profileId: sInfo.profileId,
+            profileName: sInfo.profileName,
+            shell: sInfo.shell,
+            executable: sInfo.executable,
+            pid: sInfo.pid,
+            state: sInfo.state,
+            envMode: sInfo.envMode,
+            cwd: sInfo.cwd,
+            jobCleanup: sInfo.jobCleanup,
+            exitCode: null,
+            warnings: sInfo.warnings,
+            failureReport: null,
+            unreadActivity: false,
+            dynamicTitle: null,
+          },
+        },
+      }));
+      // Sync exact measured xterm dimensions once session is bound.
+      setTimeout(() => terminalRegistry.fit(paneId), 20);
+    } else {
+      terminalRegistry.bindSession(paneId, null);
+      set((s) => ({
+        panes: {
+          ...s.panes,
+          [paneId]: {
+            ...(s.panes[paneId] ?? {}),
+            paneId,
+            sessionId: null,
+            state: "failed",
+            failureReport: outcome.report,
+          },
+        },
+      }));
+    }
+  },
+
+  async retryPaneWithRecovery(paneId, mode) {
+    const state = get();
+    const cur = state.panes[paneId];
+    const targetProfileId =
+      mode.kind === "alternateProfile" ? mode.profileId : cur?.profileId ?? state.defaultProfileId;
+    if (!targetProfileId) return;
+
+    if (mode.kind === "alternateProfile") {
+      set((s) => ({
+        workspaces: s.workspaces.map((w) =>
+          w.id === s.activeWorkspaceId
+            ? {
+                ...w,
+                tabs: w.tabs.map((t) => ({
+                  ...t,
+                  layout: updatePaneProfile(t.layout, paneId, targetProfileId),
+                })),
+              }
+            : w,
+        ),
+      }));
+    }
+
+    terminalRegistry.reset(paneId);
+    const fitted = terminalRegistry.fit(paneId);
+    await get().startPaneSession(paneId, {
+      profileId: targetProfileId,
+      recoveryMode: mode,
+      cols: fitted.cols,
+      rows: fitted.rows,
+    });
+  },
+
+  setModal(modal) {
+    set({ modal });
+  },
+
+  toggleSidebar() {
+    void get().updateSettings({ showSidebar: !get().settings.showSidebar });
+  },
+
+  toggleFocusMode() {
+    set((s) => ({ focusMode: !s.focusMode }));
+  },
+
+  dismissFirstRunHint() {
+    set({ firstRunHintDismissed: true });
+    void get().updateSettings({ showShellSyntaxHints: false });
+  },
+
+  async persistWorkspaces() {
+    const s = get();
+    const doc: WorkspacesDocument = {
+      schemaVersion: 1,
+      activeWorkspaceId: s.activeWorkspaceId,
+      workspaces: s.workspaces,
+    };
+    try {
+      await ipc.workspacesSave(doc);
+    } catch (err) {
+      console.error("Failed to persist workspaces:", err);
+    }
+  },
+
+  async syncLiveCwdsAndPersist() {
+    try {
+      const snapshot = await ipc.sessionsSnapshotCwds();
+      const s = get();
+      let changed = false;
+      const nextPanes = { ...s.panes };
+      let nextWorkspaces = s.workspaces;
+
+      for (const [paneId, pane] of Object.entries(s.panes)) {
+        if (!pane.sessionId) continue;
+        const liveCwd = snapshot[pane.sessionId];
+        if (!liveCwd || liveCwd.directory.kind !== "windowsPath") continue;
+
+        const currentPath =
+          pane.cwd?.directory.kind === "windowsPath" ? pane.cwd.directory.path : null;
+        const newPath = liveCwd.directory.path;
+
+        if (!currentPath || currentPath.toLowerCase() !== newPath.toLowerCase()) {
+          changed = true;
+          nextPanes[paneId] = { ...pane, cwd: liveCwd };
+          nextWorkspaces = nextWorkspaces.map((w) => ({
+            ...w,
+            tabs: w.tabs.map((t) => ({
+              ...t,
+              layout: updatePaneCwd(t.layout, paneId, newPath),
+            })),
+          }));
+        }
+      }
+
+      if (changed) {
+        set({ panes: nextPanes, workspaces: nextWorkspaces });
+      }
+      await get().persistWorkspaces();
+    } catch (err) {
+      console.error("Failed to sync live CWDs:", err);
+      await get().persistWorkspaces();
+    }
+  },
+}));
+
+function handleSessionEvent(
+  paneId: string,
+  ev: SessionEvent,
+  get: () => AppStoreState,
+  set: (partial: Partial<AppStoreState> | ((s: AppStoreState) => Partial<AppStoreState>)) => void,
+) {
+  switch (ev.event) {
+    case "output": {
+      // Bypass React state entirely for terminal bytes (Section 3 & 10)!
+      const bytes = new Uint8Array(ev.data);
+      terminalRegistry.writeOutput(paneId, ev.sessionId, bytes, ev.endOffset);
+      // Mark unread badge ONLY if pane belongs to an inactive tab.
+      const st = get();
+      const ws = st.workspaces.find((w) => w.id === st.activeWorkspaceId);
+      const activeTab = ws?.tabs.find((t) => t.tabId === ws.activeTabId);
+      const isVisible = activeTab ? collectPaneIds(activeTab.layout).includes(paneId) : false;
+      if (!isVisible && st.panes[paneId] && !st.panes[paneId].unreadActivity) {
+        set((s) => ({
+          panes: {
+            ...s.panes,
+            [paneId]: { ...s.panes[paneId], unreadActivity: true },
+          },
+        }));
+      }
+      break;
+    }
+    case "state": {
+      set((s) => {
+        const cur = s.panes[paneId];
+        if (!cur) return {};
+        return {
+          panes: {
+            ...s.panes,
+            [paneId]: { ...cur, state: ev.state },
+          },
+        };
+      });
+      break;
+    }
+    case "processExited": {
+      const code = ev.status.exitCode ?? null;
+      terminalRegistry.writeLocalNotice(
+        paneId,
+        `\r\n\x1b[90m[Process exited with code ${code ?? "unknown"}]\x1b[0m\r\n`,
+      );
+      set((s) => {
+        const cur = s.panes[paneId];
+        if (!cur) return {};
+        return {
+          panes: {
+            ...s.panes,
+            [paneId]: { ...cur, state: "exited", exitCode: code },
+          },
+        };
+      });
+      break;
+    }
+    case "metadata": {
+      if (ev.metadata.kind === "workingDirectory") {
+        const cwd: CwdState = {
+          directory: ev.metadata.directory,
+          source: ev.metadata.source,
+          confidence: ev.metadata.confidence,
+          updatedAt: ev.metadata.updatedAt,
+        };
+        const persistedPath =
+          cwd.directory.kind === "windowsPath" ? cwd.directory.path : null;
+        set((s) => {
+          const cur = s.panes[paneId];
+          if (!cur) return {};
+          return {
+            panes: {
+              ...s.panes,
+              [paneId]: { ...cur, cwd },
+            },
+            workspaces: persistedPath
+              ? s.workspaces.map((w) => ({
+                  ...w,
+                  tabs: w.tabs.map((t) => ({
+                    ...t,
+                    layout: updatePaneCwd(t.layout, paneId, persistedPath),
+                  })),
+                }))
+              : s.workspaces,
+          };
+        });
+        if (persistedPath) {
+          void get().persistWorkspaces();
+        }
+      } else if (ev.metadata.kind === "titleChanged") {
+        const title = ev.metadata.title;
+        set((s) => {
+          const cur = s.panes[paneId];
+          if (!cur) return {};
+          return {
+            panes: {
+              ...s.panes,
+              [paneId]: { ...cur, dynamicTitle: title },
+            },
+          };
+        });
+      } else if (ev.metadata.kind === "commandExecuted") {
+        const now = Date.now();
+        set((s) => {
+          const cur = s.panes[paneId];
+          if (!cur) return {};
+          return {
+            panes: {
+              ...s.panes,
+              [paneId]: {
+                ...cur,
+                commandRunning: true,
+                commandStartedAt: now,
+              },
+            },
+          };
+        });
+      } else if (ev.metadata.kind === "commandFinished") {
+        const exitCode = ev.metadata.exitCode ?? null;
+        const now = Date.now();
+        set((s) => {
+          const cur = s.panes[paneId];
+          if (!cur) return {};
+          const durationMs =
+            cur.commandStartedAt != null ? Math.max(0, now - cur.commandStartedAt) : null;
+          return {
+            panes: {
+              ...s.panes,
+              [paneId]: {
+                ...cur,
+                commandRunning: false,
+                commandStartedAt: null,
+                lastCommandExitCode: exitCode,
+                lastCommandDurationMs: durationMs,
+              },
+            },
+          };
+        });
+      } else if (ev.metadata.kind === "promptStart") {
+        set((s) => {
+          const cur = s.panes[paneId];
+          if (!cur || !cur.commandRunning) return {};
+          return {
+            panes: {
+              ...s.panes,
+              [paneId]: {
+                ...cur,
+                commandRunning: false,
+                commandStartedAt: null,
+              },
+            },
+          };
+        });
+      }
+      break;
+    }
+    case "launchFailure": {
+      set((s) => {
+        const cur = s.panes[paneId];
+        if (!cur) return {};
+        return {
+          panes: {
+            ...s.panes,
+            [paneId]: { ...cur, state: "failed", failureReport: ev.report },
+          },
+        };
+      });
+      break;
+    }
+    case "error": {
+      terminalRegistry.writeLocalNotice(
+        paneId,
+        `\r\n\x1b[31m[Session error (${ev.stage}): ${ev.message}]\x1b[0m\r\n`,
+      );
+      break;
+    }
+    case "outputClosed":
+      break;
+  }
+}

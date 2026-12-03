@@ -1,0 +1,15 @@
+{
+  "name": "tcosmos-workspace",
+  "private": true,
+  "workspaces": [
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev:desktop": "npm --workspace @tcosmos/desktop run dev",
+    "build:desktop": "npm --workspace @tcosmos/desktop run build",
+    "test:desktop": "npm --workspace @tcosmos/desktop run test",
+    "typecheck": "npm --workspace @tcosmos/desktop run typecheck",
+    "probe": "cargo run -p terminal-probe --",
+    "test:rust": "cargo test --workspace"
+  }
+}
