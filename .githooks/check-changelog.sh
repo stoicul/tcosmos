@@ -29,7 +29,7 @@ extract_section() {
 has_release_notes() {
   tag="$1"
   body="$(extract_section "$tag" || true)"
-  printf '%s\n' "$body" | grep -Eq '^[[:space:]]*-[[:space:]]+[^*(]'
+  printf '%s\n' "$body" | grep -Ev '^[[:space:]]*-[[:space:]]+\*\(' | grep -Eq '^[[:space:]]*-[[:space:]]+[^[:space:]]'
 }
 
 case "${1:-}" in
