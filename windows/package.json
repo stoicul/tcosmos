@@ -10,6 +10,7 @@
     "test:desktop": "npm --workspace @tcosmos/desktop run test",
     "typecheck": "npm --workspace @tcosmos/desktop run typecheck",
     "probe": "cargo run -p terminal-probe --",
-    "test:rust": "cargo test --workspace"
+    "test:rust": "cargo test --workspace",
+    "release": "powershell -ExecutionPolicy Bypass -File scripts/release.ps1"
   }
 }

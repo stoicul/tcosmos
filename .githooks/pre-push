@@ -1,0 +1,29 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
+
+echo "[pre-push] Running local checks before push (OS: ${OS_NAME})..."
+
+case "$OS_NAME" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    cd "$REPO_ROOT/windows"
+    echo "[pre-push] 1/3 Typechecking Windows desktop frontend..."
+    npm run typecheck
+    echo "[pre-push] 2/3 Running Windows desktop Vitest suite..."
+    npm run test:desktop
+    echo "[pre-push] 3/3 Running Rust workspace tests..."
+    cargo test --workspace
+    ;;
+  Darwin)
+    cd "$REPO_ROOT/macos"
+    echo "[pre-push] Running macOS Swift tests..."
+    swift test
+    ;;
+  *)
+    echo "[pre-push] Unrecognized OS ($OS_NAME); skipping platform-specific checks."
+    ;;
+esac
+
+echo "[pre-push] All local checks passed!"

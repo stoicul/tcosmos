@@ -14,6 +14,7 @@ node_modules/
 dist/
 dist-ssr/
 target/
+release-artifacts/
 .build/
 .swiftpm/
 DerivedData/
