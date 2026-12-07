@@ -470,6 +470,7 @@ if (-not $Global:__TCosmosShellIntegrationLoaded) {
             if ($loc -and $loc.Provider -and $loc.Provider.Name -eq 'FileSystem') {
                 $winPath = $loc.ProviderPath
                 if ($winPath) {
+                    try { [System.IO.Directory]::SetCurrentDirectory($winPath) } catch {}
                     $uriPath = $winPath -replace '\\', '/'
                     $computer = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { 'localhost' }
                     [Console]::Write("$esc]7;file://$computer/$uriPath$bel")

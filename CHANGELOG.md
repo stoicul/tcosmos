@@ -13,6 +13,12 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### Shared / CI
 - Added workspace agent skills (`.agents/skills/`) and pre-push changelog enforcement.
 
+## [windows-v0.1.1] - 2026-12-07
+
+### Fixed
+- Fixed PowerShell working directory being overwritten back to the startup folder by Win32 PEB fallback on save/exit.
+- Synced PowerShell's process directory (`SetCurrentDirectory`) alongside OSC 7 / 9;9 updates.
+
 ## [windows-v0.1.0] - 2026-12-07
 
 ### Added

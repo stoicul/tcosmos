@@ -1050,6 +1050,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
       for (const [paneId, pane] of Object.entries(s.panes)) {
         if (!pane.sessionId) continue;
+        // Never let Win32 PEB process inspection overwrite an OSC-confirmed directory
+        // (e.g. PowerShell `cd` updates SessionState/OSC 7/9;9 without always changing Win32 PEB CWD).
+        if (
+          pane.cwd &&
+          (pane.cwd.source === "osc7" ||
+            pane.cwd.source === "osc99" ||
+            pane.cwd.source === "osc633")
+        ) {
+          continue;
+        }
         const liveCwd = snapshot[pane.sessionId];
         if (!liveCwd || liveCwd.directory.kind !== "windowsPath") continue;
 
