@@ -61,12 +61,22 @@ jobs:
           Compress-Archive -Path "target/release/tcosmos-desktop.exe" -DestinationPath $zipPath -Force
           "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
 
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        working-directory: .
+        run: |
+          chmod +x .githooks/check-changelog.sh
+          .githooks/check-changelog.sh --extract "${{ env.RELEASE_TAG }}" > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release ${{ env.RELEASE_TAG }}" > release-notes.md
+          fi
+
       - name: Create GitHub Release (Windows)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: "tCosmos Windows (${{ env.RELEASE_TAG }})"
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             windows/release-artifacts/tCosmos-${{ env.RELEASE_TAG }}-x64.zip
             windows/target/release/tcosmos-desktop.exe

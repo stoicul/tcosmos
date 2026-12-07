@@ -4,6 +4,9 @@ set -eu
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
 
+# 0. Verify CHANGELOG.md is updated before running slower build/test checks.
+"$REPO_ROOT/.githooks/check-changelog.sh" --check-push
+
 echo "[pre-push] Running local checks before push (OS: ${OS_NAME})..."
 
 case "$OS_NAME" in

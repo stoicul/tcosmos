@@ -42,11 +42,20 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent tCosmos.app "release-artifacts/tCosmos-${TAG}-arm64.zip"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
 
+      - name: Extract release notes from CHANGELOG.md
+        working-directory: .
+        run: |
+          chmod +x .githooks/check-changelog.sh
+          .githooks/check-changelog.sh --extract "${{ env.RELEASE_TAG }}" > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release ${{ env.RELEASE_TAG }}" > release-notes.md
+          fi
+
       - name: Create GitHub Release (macOS)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: "tCosmos macOS (${{ env.RELEASE_TAG }})"
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             macos/release-artifacts/tCosmos-${{ env.RELEASE_TAG }}-arm64.zip
