@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 public enum ShellKind: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -32,6 +33,17 @@ public enum ShellKind: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    public var defaultAccentHex: String {
+        switch self {
+        case .zsh: return "#38BDF8"
+        case .bash: return "#F97316"
+        case .fish: return "#4ADE80"
+        case .pwsh: return "#3B82F6"
+        case .sh: return "#94A3B8"
+        case .custom: return "#A855F7"
+        }
+    }
+
     public var syntaxHint: String {
         switch self {
         case .zsh:
@@ -41,7 +53,7 @@ public enum ShellKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .fish:
             return "Fish: Friendly Interactive Shell (~/.config/fish/config.fish)"
         case .pwsh:
-            return "PowerShell 7: cross-platform object pipeline (`Get-ChildItem`, `pwsh`)"
+            return "PowerShell 7: cross-platform object pipeline (Get-ChildItem, pwsh)"
         case .sh:
             return "POSIX sh: minimal strict Bourne shell semantics"
         case .custom:
@@ -106,6 +118,7 @@ public enum RecoveryMode: Equatable, Hashable, Sendable {
     case freshEnvironment
     case minimalEnvironment
     case minimalPath
+    case alternateProfile(profileId: String)
 }
 
 public enum ClosePolicy: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -117,9 +130,69 @@ public enum ClosePolicy: String, Codable, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .confirmIfActive: return "Confirm if running"
+        case .confirmIfActive: return "Confirm when closing active session"
         case .alwaysConfirm: return "Always confirm"
-        case .neverConfirm: return "Never confirm"
+        case .neverConfirm: return "Close without confirmation"
+        }
+    }
+}
+
+public enum BackdropEffect: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case underWindow
+    case hudGlass
+    case sidebar
+    case popover
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .none: return "None (Clear / Solid)"
+        case .underWindow: return "Frosted Glass (Under Window)"
+        case .hudGlass: return "HUD Vibrancy (Dark Translucent)"
+        case .sidebar: return "Wallpaper-Tinted (Sidebar)"
+        case .popover: return "Popover Glass"
+        }
+    }
+
+    public var nsMaterial: NSVisualEffectView.Material? {
+        switch self {
+        case .none: return nil
+        case .underWindow: return .underWindowBackground
+        case .hudGlass: return .hudWindow
+        case .sidebar: return .sidebar
+        case .popover: return .popover
+        }
+    }
+}
+
+public enum AmbientEffect: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case snowfall
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .none: return "None"
+        case .snowfall: return "Snowfall"
+        }
+    }
+}
+
+public enum CursorStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case block
+    case bar
+    case underline
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .block: return "Block"
+        case .bar: return "Bar"
+        case .underline: return "Underline"
         }
     }
 }
@@ -176,6 +249,7 @@ public struct ShellProfile: Codable, Identifiable, Equatable, Sendable {
     public var envMode: EnvironmentBaseMode
     public var envOverlays: [EnvOverlayOp]
     public var themeId: String
+    public var accentColorHex: String?
     public var closePolicy: ClosePolicy
     public var isBuiltin: Bool
     public var available: Bool
@@ -191,7 +265,8 @@ public struct ShellProfile: Codable, Identifiable, Equatable, Sendable {
         defaultCwd: String? = nil,
         envMode: EnvironmentBaseMode = .inherit,
         envOverlays: [EnvOverlayOp] = [],
-        themeId: String = "cosmos-dark",
+        themeId: String = "default",
+        accentColorHex: String? = nil,
         closePolicy: ClosePolicy = .confirmIfActive,
         isBuiltin: Bool = false,
         available: Bool = true,
@@ -207,11 +282,75 @@ public struct ShellProfile: Codable, Identifiable, Equatable, Sendable {
         self.envMode = envMode
         self.envOverlays = envOverlays
         self.themeId = themeId
+        self.accentColorHex = accentColorHex
         self.closePolicy = closePolicy
         self.isBuiltin = isBuiltin
         self.available = available
         self.version = version
         self.unavailableReason = unavailableReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, shell, executablePath, args, defaultCwd
+        case envMode, envOverlays, themeId, accentColorHex, closePolicy
+        case isBuiltin, available, version, unavailableReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        shell = try c.decode(ShellKind.self, forKey: .shell)
+        executablePath = try c.decode(String.self, forKey: .executablePath)
+        args = try c.decodeIfPresent([String].self, forKey: .args) ?? ["-l"]
+        defaultCwd = try c.decodeIfPresent(String.self, forKey: .defaultCwd)
+        envMode = try c.decodeIfPresent(EnvironmentBaseMode.self, forKey: .envMode) ?? .inherit
+        envOverlays = try c.decodeIfPresent([EnvOverlayOp].self, forKey: .envOverlays) ?? []
+        themeId = try c.decodeIfPresent(String.self, forKey: .themeId) ?? "default"
+        accentColorHex = try c.decodeIfPresent(String.self, forKey: .accentColorHex)
+        closePolicy = try c.decodeIfPresent(ClosePolicy.self, forKey: .closePolicy) ?? .confirmIfActive
+        isBuiltin = try c.decodeIfPresent(Bool.self, forKey: .isBuiltin) ?? false
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? true
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        unavailableReason = try c.decodeIfPresent(String.self, forKey: .unavailableReason)
+    }
+
+    public var resolvedAccentHex: String {
+        accentColorHex ?? shell.defaultAccentHex
+    }
+}
+
+public struct ProfileOverride: Codable, Equatable, Sendable {
+    public var name: String?
+    public var args: [String]?
+    public var defaultCwd: String?
+    public var clearDefaultCwd: Bool?
+    public var envMode: EnvironmentBaseMode?
+    public var envOverlays: [EnvOverlayOp]?
+    public var themeId: String?
+    public var accentColorHex: String?
+    public var closePolicy: ClosePolicy?
+
+    public init(
+        name: String? = nil,
+        args: [String]? = nil,
+        defaultCwd: String? = nil,
+        clearDefaultCwd: Bool? = nil,
+        envMode: EnvironmentBaseMode? = nil,
+        envOverlays: [EnvOverlayOp]? = nil,
+        themeId: String? = nil,
+        accentColorHex: String? = nil,
+        closePolicy: ClosePolicy? = nil
+    ) {
+        self.name = name
+        self.args = args
+        self.defaultCwd = defaultCwd
+        self.clearDefaultCwd = clearDefaultCwd
+        self.envMode = envMode
+        self.envOverlays = envOverlays
+        self.themeId = themeId
+        self.accentColorHex = accentColorHex
+        self.closePolicy = closePolicy
     }
 }
 
@@ -226,19 +365,22 @@ public struct TerminalPaneConfig: Codable, Equatable, Sendable {
     public var title: String?
     public var cwd: String?
     public var themeId: String?
+    public var textColorHex: String?
 
     public init(
         paneId: String = UUID().uuidString,
         profileId: String,
         title: String? = nil,
         cwd: String? = nil,
-        themeId: String? = nil
+        themeId: String? = nil,
+        textColorHex: String? = nil
     ) {
         self.paneId = paneId
         self.profileId = profileId
         self.title = title
         self.cwd = cwd
         self.themeId = themeId
+        self.textColorHex = textColorHex
     }
 }
 
@@ -352,6 +494,45 @@ public indirect enum LayoutNode: Codable, Equatable, Sendable {
             )
         }
     }
+
+    public func updatingAllPanes(_ transform: (inout TerminalPaneConfig) -> Void) -> LayoutNode {
+        switch self {
+        case .terminal(var config):
+            transform(&config)
+            return .terminal(config)
+        case .split(let splitId, let dir, let ratio, let first, let second):
+            return .split(
+                splitId: splitId,
+                direction: dir,
+                ratio: ratio,
+                first: first.updatingAllPanes(transform),
+                second: second.updatingAllPanes(transform)
+            )
+        }
+    }
+
+    public func cloningWithFreshIds(liveCwds: [String: String]) -> LayoutNode {
+        switch self {
+        case .terminal(let config):
+            let fresh = TerminalPaneConfig(
+                paneId: UUID().uuidString,
+                profileId: config.profileId,
+                title: config.title,
+                cwd: liveCwds[config.paneId] ?? config.cwd,
+                themeId: config.themeId,
+                textColorHex: config.textColorHex
+            )
+            return .terminal(fresh)
+        case .split(_, let dir, let ratio, let first, let second):
+            return .split(
+                splitId: UUID().uuidString,
+                direction: dir,
+                ratio: ratio,
+                first: first.cloningWithFreshIds(liveCwds: liveCwds),
+                second: second.cloningWithFreshIds(liveCwds: liveCwds)
+            )
+        }
+    }
 }
 
 public struct WorkspaceTab: Codable, Identifiable, Equatable, Sendable {
@@ -384,15 +565,34 @@ public struct WorkspaceTab: Codable, Identifiable, Equatable, Sendable {
 public struct Workspace: Codable, Identifiable, Equatable, Sendable {
     public var id: String
     public var name: String
+    public var colorHex: String?
     public var defaultCwd: String?
     public var defaultProfileId: String?
     public var tabs: [WorkspaceTab]
     public var activeTabId: String?
     public var updatedAt: Date
 
+    public static let folderColorPalette: [(name: String, hex: String)] = [
+        ("Sky", "#38BDF8"),
+        ("Blue", "#3B82F6"),
+        ("Emerald", "#4ADE80"),
+        ("Teal", "#2DD4BF"),
+        ("Amber", "#FBBF24"),
+        ("Orange", "#FB923C"),
+        ("Coral", "#F87171"),
+        ("Violet", "#A78BFA"),
+        ("Pink", "#F472B6"),
+        ("Slate", "#94A3B8"),
+    ]
+
+    public var resolvedColorHex: String {
+        colorHex ?? "#38BDF8"
+    }
+
     public init(
         id: String = UUID().uuidString,
         name: String,
+        colorHex: String? = nil,
         defaultCwd: String? = nil,
         defaultProfileId: String? = nil,
         tabs: [WorkspaceTab] = [],
@@ -401,11 +601,28 @@ public struct Workspace: Codable, Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.name = name
+        self.colorHex = colorHex
         self.defaultCwd = defaultCwd
         self.defaultProfileId = defaultProfileId
         self.tabs = tabs
         self.activeTabId = activeTabId
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, colorHex, defaultCwd, defaultProfileId, tabs, activeTabId, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex)
+        defaultCwd = try c.decodeIfPresent(String.self, forKey: .defaultCwd)
+        defaultProfileId = try c.decodeIfPresent(String.self, forKey: .defaultProfileId)
+        tabs = try c.decodeIfPresent([WorkspaceTab].self, forKey: .tabs) ?? []
+        activeTabId = try c.decodeIfPresent(String.self, forKey: .activeTabId)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 }
 
@@ -428,19 +645,35 @@ public struct WorkspacesDocument: Codable, Sendable {
 public struct ProfilesDocument: Codable, Sendable {
     public var schemaVersion: Int
     public var customProfiles: [ShellProfile]
+    public var overrides: [String: ProfileOverride]
     public var hiddenBuiltinIds: [String]
     public var defaultProfileId: String?
 
     public init(
         schemaVersion: Int = 1,
         customProfiles: [ShellProfile] = [],
+        overrides: [String: ProfileOverride] = [:],
         hiddenBuiltinIds: [String] = [],
         defaultProfileId: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.customProfiles = customProfiles
+        self.overrides = overrides
         self.hiddenBuiltinIds = hiddenBuiltinIds
         self.defaultProfileId = defaultProfileId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, customProfiles, overrides, hiddenBuiltinIds, defaultProfileId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        customProfiles = try c.decodeIfPresent([ShellProfile].self, forKey: .customProfiles) ?? []
+        overrides = try c.decodeIfPresent([String: ProfileOverride].self, forKey: .overrides) ?? [:]
+        hiddenBuiltinIds = try c.decodeIfPresent([String].self, forKey: .hiddenBuiltinIds) ?? []
+        defaultProfileId = try c.decodeIfPresent(String.self, forKey: .defaultProfileId)
     }
 }
 
@@ -451,33 +684,51 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var fontSize: Double
     public var lineHeight: Double
     public var scrollbackLines: Int
+    public var cursorStyle: CursorStyle
+    public var cursorBlink: Bool
     public var copyOnSelect: Bool
     public var confirmMultilinePaste: Bool
     public var optionAsMeta: Bool
     public var restoreWorkspaceOnStart: Bool
     public var showSidebar: Bool
     public var showShellSyntaxHints: Bool
+    public var shellIntegrationEnabled: Bool
+    public var showTabActivityIndicators: Bool
     public var showMenuBarItem: Bool
-    public var translucentWindow: Bool
+    public var backdropEffect: BackdropEffect
+    public var translucentChrome: Bool
     public var terminalOpacity: Double
+    public var ambientEffect: AmbientEffect
+    public var ambientEffectIntensity: Double
     public var defaultClosePolicy: ClosePolicy
+
+    public var isTerminalTranslucent: Bool {
+        backdropEffect != .none || terminalOpacity < 0.99 || translucentChrome
+    }
 
     public init(
         schemaVersion: Int = 1,
         themeId: String = "cosmos-dark",
         fontFamily: String = "SF Mono",
-        fontSize: Double = 13,
+        fontSize: Double = 11,
         lineHeight: Double = 1.25,
-        scrollbackLines: Int = 5000,
+        scrollbackLines: Int = 10000,
+        cursorStyle: CursorStyle = .block,
+        cursorBlink: Bool = true,
         copyOnSelect: Bool = false,
         confirmMultilinePaste: Bool = true,
         optionAsMeta: Bool = true,
         restoreWorkspaceOnStart: Bool = true,
         showSidebar: Bool = true,
-        showShellSyntaxHints: Bool = true,
+        showShellSyntaxHints: Bool = false,
+        shellIntegrationEnabled: Bool = true,
+        showTabActivityIndicators: Bool = true,
         showMenuBarItem: Bool = true,
-        translucentWindow: Bool = true,
-        terminalOpacity: Double = 0.92,
+        backdropEffect: BackdropEffect = .underWindow,
+        translucentChrome: Bool = true,
+        terminalOpacity: Double = 0.88,
+        ambientEffect: AmbientEffect = .none,
+        ambientEffectIntensity: Double = 0.55,
         defaultClosePolicy: ClosePolicy = .confirmIfActive
     ) {
         self.schemaVersion = schemaVersion
@@ -486,15 +737,159 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.fontSize = fontSize
         self.lineHeight = lineHeight
         self.scrollbackLines = scrollbackLines
+        self.cursorStyle = cursorStyle
+        self.cursorBlink = cursorBlink
         self.copyOnSelect = copyOnSelect
         self.confirmMultilinePaste = confirmMultilinePaste
         self.optionAsMeta = optionAsMeta
         self.restoreWorkspaceOnStart = restoreWorkspaceOnStart
         self.showSidebar = showSidebar
         self.showShellSyntaxHints = showShellSyntaxHints
+        self.shellIntegrationEnabled = shellIntegrationEnabled
+        self.showTabActivityIndicators = showTabActivityIndicators
         self.showMenuBarItem = showMenuBarItem
-        self.translucentWindow = translucentWindow
+        self.backdropEffect = backdropEffect
+        self.translucentChrome = translucentChrome
         self.terminalOpacity = terminalOpacity
+        self.ambientEffect = ambientEffect
+        self.ambientEffectIntensity = ambientEffectIntensity
         self.defaultClosePolicy = defaultClosePolicy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, themeId, fontFamily, fontSize, lineHeight, scrollbackLines
+        case cursorStyle, cursorBlink, copyOnSelect, confirmMultilinePaste, optionAsMeta
+        case restoreWorkspaceOnStart, showSidebar, showShellSyntaxHints, shellIntegrationEnabled
+        case showTabActivityIndicators, showMenuBarItem, backdropEffect, translucentWindow, translucentChrome
+        case terminalOpacity, ambientEffect, ambientEffectIntensity, defaultClosePolicy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        themeId = try c.decodeIfPresent(String.self, forKey: .themeId) ?? "cosmos-dark"
+        fontFamily = try c.decodeIfPresent(String.self, forKey: .fontFamily) ?? "SF Mono"
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 11
+        lineHeight = try c.decodeIfPresent(Double.self, forKey: .lineHeight) ?? 1.25
+        scrollbackLines = try c.decodeIfPresent(Int.self, forKey: .scrollbackLines) ?? 10000
+        cursorStyle = try c.decodeIfPresent(CursorStyle.self, forKey: .cursorStyle) ?? .block
+        cursorBlink = try c.decodeIfPresent(Bool.self, forKey: .cursorBlink) ?? true
+        copyOnSelect = try c.decodeIfPresent(Bool.self, forKey: .copyOnSelect) ?? false
+        confirmMultilinePaste = try c.decodeIfPresent(Bool.self, forKey: .confirmMultilinePaste) ?? true
+        optionAsMeta = try c.decodeIfPresent(Bool.self, forKey: .optionAsMeta) ?? true
+        restoreWorkspaceOnStart = try c.decodeIfPresent(Bool.self, forKey: .restoreWorkspaceOnStart) ?? true
+        showSidebar = try c.decodeIfPresent(Bool.self, forKey: .showSidebar) ?? true
+        showShellSyntaxHints = try c.decodeIfPresent(Bool.self, forKey: .showShellSyntaxHints) ?? false
+        shellIntegrationEnabled = try c.decodeIfPresent(Bool.self, forKey: .shellIntegrationEnabled) ?? true
+        showTabActivityIndicators = try c.decodeIfPresent(Bool.self, forKey: .showTabActivityIndicators) ?? true
+        showMenuBarItem = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarItem) ?? true
+        if let effect = try c.decodeIfPresent(BackdropEffect.self, forKey: .backdropEffect) {
+            backdropEffect = effect
+        } else if let legacyTranslucent = try c.decodeIfPresent(Bool.self, forKey: .translucentWindow) {
+            backdropEffect = legacyTranslucent ? .underWindow : .none
+        } else {
+            backdropEffect = .underWindow
+        }
+        translucentChrome = try c.decodeIfPresent(Bool.self, forKey: .translucentChrome) ?? true
+        terminalOpacity = try c.decodeIfPresent(Double.self, forKey: .terminalOpacity) ?? 0.88
+        ambientEffect = try c.decodeIfPresent(AmbientEffect.self, forKey: .ambientEffect) ?? .none
+        ambientEffectIntensity = try c.decodeIfPresent(Double.self, forKey: .ambientEffectIntensity) ?? 0.55
+        defaultClosePolicy = try c.decodeIfPresent(ClosePolicy.self, forKey: .defaultClosePolicy) ?? .confirmIfActive
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(themeId, forKey: .themeId)
+        try c.encode(fontFamily, forKey: .fontFamily)
+        try c.encode(fontSize, forKey: .fontSize)
+        try c.encode(lineHeight, forKey: .lineHeight)
+        try c.encode(scrollbackLines, forKey: .scrollbackLines)
+        try c.encode(cursorStyle, forKey: .cursorStyle)
+        try c.encode(cursorBlink, forKey: .cursorBlink)
+        try c.encode(copyOnSelect, forKey: .copyOnSelect)
+        try c.encode(confirmMultilinePaste, forKey: .confirmMultilinePaste)
+        try c.encode(optionAsMeta, forKey: .optionAsMeta)
+        try c.encode(restoreWorkspaceOnStart, forKey: .restoreWorkspaceOnStart)
+        try c.encode(showSidebar, forKey: .showSidebar)
+        try c.encode(showShellSyntaxHints, forKey: .showShellSyntaxHints)
+        try c.encode(shellIntegrationEnabled, forKey: .shellIntegrationEnabled)
+        try c.encode(showTabActivityIndicators, forKey: .showTabActivityIndicators)
+        try c.encode(showMenuBarItem, forKey: .showMenuBarItem)
+        try c.encode(backdropEffect, forKey: .backdropEffect)
+        try c.encode(translucentChrome, forKey: .translucentChrome)
+        try c.encode(terminalOpacity, forKey: .terminalOpacity)
+        try c.encode(ambientEffect, forKey: .ambientEffect)
+        try c.encode(ambientEffectIntensity, forKey: .ambientEffectIntensity)
+        try c.encode(defaultClosePolicy, forKey: .defaultClosePolicy)
+    }
+}
+
+// MARK: - OSC 9;4 Progress State
+
+public enum TerminalProgressKind: String, Equatable, Sendable {
+    case hidden
+    case normal
+    case error
+    case indeterminate
+    case paused
+
+    var priority: Int {
+        switch self {
+        case .error: return 4
+        case .paused: return 3
+        case .normal: return 2
+        case .indeterminate: return 1
+        case .hidden: return 0
+        }
+    }
+}
+
+public struct TerminalProgressState: Equatable, Sendable {
+    public var kind: TerminalProgressKind
+    public var percent: Int?
+
+    public init(kind: TerminalProgressKind, percent: Int? = nil) {
+        self.kind = kind
+        self.percent = percent
+    }
+
+    /// Parses an OSC 9;4 payload after the leading `9;` prefix (e.g. `"4;1;65"` or `"4;3"`).
+    public static func parseOsc94(_ payloadAfterOsc9: String) -> TerminalProgressState? {
+        let parts = payloadAfterOsc9.split(separator: ";", omittingEmptySubsequences: false)
+        guard let sub = parts.first, sub == "4" else { return nil }
+        guard parts.count >= 2, let stateCode = Int(parts[1].trimmingCharacters(in: .whitespaces)) else {
+            return nil
+        }
+
+        let rawPercent: Int? = parts.count >= 3
+            ? Int(parts[2].trimmingCharacters(in: .whitespaces))
+            : nil
+
+        switch stateCode {
+        case 0:
+            return TerminalProgressState(kind: .hidden, percent: nil)
+        case 1:
+            return TerminalProgressState(kind: .normal, percent: min(100, max(0, rawPercent ?? 0)))
+        case 2:
+            return TerminalProgressState(kind: .error, percent: min(100, max(0, rawPercent ?? 100)))
+        case 3:
+            return TerminalProgressState(kind: .indeterminate, percent: nil)
+        case 4:
+            return TerminalProgressState(kind: .paused, percent: min(100, max(0, rawPercent ?? 0)))
+        default:
+            return nil
+        }
+    }
+
+    public static func mostProminent(in states: [TerminalProgressState]) -> TerminalProgressState? {
+        states
+            .filter { $0.kind != .hidden }
+            .max { lhs, rhs in
+                if lhs.kind.priority != rhs.kind.priority {
+                    return lhs.kind.priority < rhs.kind.priority
+                }
+                return (lhs.percent ?? 0) < (rhs.percent ?? 0)
+            }
     }
 }

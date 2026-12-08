@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Search, X } from "lucide-react";
-import { TERMINAL_THEME_LIST } from "../features/terminal/terminalRegistry";
+import { TERMINAL_THEME_LIST, terminalRegistry } from "../features/terminal/terminalRegistry";
 import { useAppStore } from "../stores/appStore";
 
 interface CommandItem {
@@ -22,6 +22,13 @@ export const CommandPalette: React.FC = () => {
   const setModal = useAppStore((s) => s.setModal);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleFocusMode = useAppStore((s) => s.toggleFocusMode);
+  const togglePaneZoom = useAppStore((s) => s.togglePaneZoom);
+  const toggleTabBroadcast = useAppStore((s) => s.toggleTabBroadcast);
+  const settings = useAppStore((s) => s.settings);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
+  const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -59,6 +66,40 @@ export const CommandPalette: React.FC = () => {
         run: () => toggleFocusMode(),
       },
       {
+        id: "open-expose",
+        label: "Open Workspace Exposé (Ctrl+Shift+O)",
+        category: "View",
+        run: () => setModal({ kind: "expose" }),
+      },
+      {
+        id: "toggle-pane-zoom",
+        label: "Toggle Pane Zoom (Ctrl+Shift+Z)",
+        category: "Layout",
+        run: () => togglePaneZoom(),
+      },
+      {
+        id: "toggle-broadcast",
+        label: "Toggle Broadcast Input / Sync Panes (Ctrl+Shift+B)",
+        category: "Layout",
+        run: () => toggleTabBroadcast(),
+      },
+      {
+        id: "prev-prompt",
+        label: "Jump to Previous Prompt (Ctrl+Shift+Up)",
+        category: "Terminal",
+        run: () => {
+          if (focusedPaneId) terminalRegistry.jumpPreviousPrompt(focusedPaneId);
+        },
+      },
+      {
+        id: "next-prompt",
+        label: "Jump to Next Prompt (Ctrl+Shift+Down)",
+        category: "Terminal",
+        run: () => {
+          if (focusedPaneId) terminalRegistry.jumpNextPrompt(focusedPaneId);
+        },
+      },
+      {
         id: "open-env",
         label: "Open Environment Inspector & Diff",
         category: "Diagnostics",
@@ -82,7 +123,38 @@ export const CommandPalette: React.FC = () => {
         category: "Settings",
         run: () => setModal({ kind: "settings" }),
       },
+      {
+        id: "toggle-snowfall",
+        label:
+          settings.ambientEffect === "snowfall"
+            ? "Ambient Effect: Disable Snowfall"
+            : "Ambient Effect: Enable Snowfall",
+        category: "Appearance",
+        run: () =>
+          void updateSettings({
+            ambientEffect: settings.ambientEffect === "snowfall" ? "none" : "snowfall",
+          }),
+      },
+      {
+        id: "check-updates",
+        label: "Check for Updates",
+        category: "App",
+        run: () => void checkForUpdates(true),
+      },
     ];
+
+    const availableRelease =
+      updateStatus.kind === "available" || updateStatus.kind === "failed"
+        ? updateStatus.release
+        : null;
+    if (availableRelease) {
+      list.unshift({
+        id: "install-update",
+        label: `Update Available: Install v${availableRelease.version} & Restart`,
+        category: "App",
+        run: () => void installAvailableUpdate(),
+      });
+    }
 
     for (const t of TERMINAL_THEME_LIST) {
       list.push({
@@ -127,7 +199,7 @@ export const CommandPalette: React.FC = () => {
     }
 
     return list;
-  }, [profiles, workspaces, focusedPaneId]);
+  }, [profiles, workspaces, focusedPaneId, settings.ambientEffect, updateStatus, checkForUpdates, installAvailableUpdate]);
 
   const filtered = items.filter(
     (it) =>
@@ -181,7 +253,7 @@ export const CommandPalette: React.FC = () => {
               fontSize: 13,
             }}
           />
-          <button className="btn-icon" onClick={() => setModal({ kind: "none" })}>
+          <button className="btn-icon" title="Close (Esc)" onClick={() => setModal({ kind: "none" })}>
             <X size={15} />
           </button>
         </div>

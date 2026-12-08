@@ -10,12 +10,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         setupMainMenu()
         appState.bootstrap()
 
-        if appState.settings.showMenuBarItem {
-            setupStatusBarItem()
+        appState.onSettingsChanged = { [weak self] newSettings in
+            self?.syncMenuBarItem(enabled: newSettings.showMenuBarItem)
         }
+        syncMenuBarItem(enabled: appState.settings.showMenuBarItem)
         showMainWindow()
     }
 
@@ -34,17 +36,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             let hostingController = NSHostingController(rootView: rootView)
 
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 1240, height: 780),
+                contentRect: NSRect(x: 0, y: 0, width: 1320, height: 840),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
             window.title = "tCosmos — macOS Terminal Manager"
-            window.minSize = NSSize(width: 880, height: 540)
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.minSize = NSSize(width: 900, height: 560)
             window.isReleasedWhenClosed = false
             window.isOpaque = false
             window.backgroundColor = .clear
-            window.titlebarAppearsTransparent = true
+            window.appearance = NSAppearance(named: .darkAqua)
             window.contentViewController = hostingController
             window.center()
             window.setFrameAutosaveName("tCosmosMainWindowAutosave")
@@ -53,6 +57,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func syncMenuBarItem(enabled: Bool) {
+        if enabled && statusItem == nil {
+            setupStatusBarItem()
+        } else if !enabled, let existing = statusItem {
+            popover?.performClose(nil)
+            NSStatusBar.system.removeStatusItem(existing)
+            statusItem = nil
+            popover = nil
+        }
     }
 
     private func setupStatusBarItem() {
@@ -67,8 +82,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = item
 
         let popover = NSPopover()
-        popover.contentSize = NSSize(width: 320, height: 310)
+        popover.contentSize = NSSize(width: 330, height: 320)
         popover.behavior = .transient
+        popover.appearance = NSAppearance(named: .darkAqua)
         let popupView = MenuBarPopoverView(appState: appState) { [weak self] in
             self?.popover?.performClose(nil)
             self?.showMainWindow()
@@ -106,10 +122,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(shellMenuItem)
         let shellMenu = NSMenu(title: "Shell")
         shellMenu.addItem(withTitle: "New Tab", action: #selector(menuNewTab), keyEquivalent: "t")
+        let dupItem = NSMenuItem(title: "Duplicate Active Tab", action: #selector(menuDuplicateTab), keyEquivalent: "T")
+        dupItem.keyEquivalentModifierMask = [.command, .shift]
+        shellMenu.addItem(dupItem)
+        shellMenu.addItem(.separator())
         shellMenu.addItem(withTitle: "Split Right", action: #selector(menuSplitRight), keyEquivalent: "d")
         let splitDownItem = NSMenuItem(title: "Split Down", action: #selector(menuSplitDown), keyEquivalent: "D")
         splitDownItem.keyEquivalentModifierMask = [.command, .shift]
         shellMenu.addItem(splitDownItem)
+        shellMenu.addItem(.separator())
+        shellMenu.addItem(withTitle: "Next Split Pane", action: #selector(menuNextPane), keyEquivalent: "]")
+        shellMenu.addItem(withTitle: "Previous Split Pane", action: #selector(menuPrevPane), keyEquivalent: "[")
+        let zoomPaneItem = NSMenuItem(title: "Toggle Pane Zoom", action: #selector(menuTogglePaneZoom), keyEquivalent: "\r")
+        zoomPaneItem.keyEquivalentModifierMask = [.command, .shift]
+        shellMenu.addItem(zoomPaneItem)
+        let broadcastItem = NSMenuItem(title: "Toggle Broadcast Input", action: #selector(menuToggleBroadcast), keyEquivalent: "B")
+        broadcastItem.keyEquivalentModifierMask = [.command, .shift]
+        shellMenu.addItem(broadcastItem)
         shellMenu.addItem(.separator())
         shellMenu.addItem(withTitle: "Close Pane", action: #selector(menuClosePane), keyEquivalent: "w")
         shellMenuItem.submenu = shellMenu
@@ -122,15 +151,44 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let paletteItem = NSMenuItem(title: "Command Palette", action: #selector(menuCommandPalette), keyEquivalent: "P")
         paletteItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(paletteItem)
+        let exposeItem = NSMenuItem(title: "Workspace Exposé", action: #selector(menuWorkspaceExpose), keyEquivalent: "O")
+        exposeItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(exposeItem)
         viewMenu.addItem(withTitle: "Find in Terminal", action: #selector(menuToggleFind), keyEquivalent: "f")
+        viewMenu.addItem(withTitle: "Previous Prompt", action: #selector(menuPrevPrompt), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Next Prompt", action: #selector(menuNextPrompt), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Toggle Focus Mode", action: #selector(menuToggleFocus), keyEquivalent: "")
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Increase Font Size", action: #selector(menuFontLarger), keyEquivalent: "+")
+        viewMenu.addItem(withTitle: "Decrease Font Size", action: #selector(menuFontSmaller), keyEquivalent: "-")
+        viewMenu.addItem(withTitle: "Reset Font Size", action: #selector(menuFontReset), keyEquivalent: "0")
+        viewMenu.addItem(.separator())
+        for i in 1...9 {
+            let tabItem = NSMenuItem(title: "Select Tab \(i)", action: #selector(menuSelectTab(_:)), keyEquivalent: "\(i)")
+            tabItem.tag = i - 1
+            viewMenu.addItem(tabItem)
+        }
         viewMenuItem.submenu = viewMenu
+
+        // Diagnostics Menu
+        let diagMenuItem = NSMenuItem()
+        mainMenu.addItem(diagMenuItem)
+        let diagMenu = NSMenu(title: "Diagnostics")
+        diagMenu.addItem(withTitle: "System Doctor", action: #selector(menuOpenDoctor), keyEquivalent: "")
+        diagMenu.addItem(withTitle: "Environment Inspector", action: #selector(menuOpenEnvInspector), keyEquivalent: "")
+        diagMenuItem.submenu = diagMenu
 
         NSApp.mainMenu = mainMenu
     }
 
     @objc private func menuNewTab() { appState.openNewTab() }
+    @objc private func menuDuplicateTab() { appState.duplicateActiveTab() }
     @objc private func menuSplitRight() { appState.splitFocusedPane(direction: .horizontal) }
     @objc private func menuSplitDown() { appState.splitFocusedPane(direction: .vertical) }
+    @objc private func menuNextPane() { appState.focusNextPane(forward: true) }
+    @objc private func menuPrevPane() { appState.focusNextPane(forward: false) }
+    @objc private func menuTogglePaneZoom() { appState.togglePaneZoom() }
+    @objc private func menuToggleBroadcast() { appState.toggleTabBroadcast() }
     @objc private func menuClosePane() {
         if let paneId = appState.focusedPaneId {
             appState.closePane(paneId)
@@ -138,35 +196,51 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc private func menuToggleSidebar() { appState.toggleSidebar() }
     @objc private func menuCommandPalette() { appState.activeSheet = .commandPalette }
+    @objc private func menuWorkspaceExpose() { appState.activeSheet = .expose }
     @objc private func menuToggleFind() { appState.showSearchBar.toggle() }
+    @objc private func menuPrevPrompt() { appState.jumpPrompt(direction: -1) }
+    @objc private func menuNextPrompt() { appState.jumpPrompt(direction: 1) }
+    @objc private func menuToggleFocus() { appState.focusMode.toggle() }
+    @objc private func menuFontLarger() { appState.adjustFontSize(delta: 1) }
+    @objc private func menuFontSmaller() { appState.adjustFontSize(delta: -1) }
+    @objc private func menuFontReset() { appState.resetFontSize() }
+    @objc private func menuSelectTab(_ sender: NSMenuItem) { appState.selectTab(at: sender.tag) }
     @objc private func menuOpenSettings() { appState.activeSheet = .settings }
+    @objc private func menuOpenDoctor() { appState.activeSheet = .doctor }
+    @objc private func menuOpenEnvInspector() { appState.activeSheet = .environmentInspector() }
 
     private func createMenuBarLogoImage() -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            let w = rect.width
-            let h = rect.height
 
-            ctx.setStrokeColor(NSColor.black.cgColor)
+            // Crisp macOS menu bar terminal icon: filled rounded terminal card with punched-out `>_` prompt
+            let boxRect = CGRect(x: 1.5, y: 2.5, width: 15.0, height: 13.0)
+            let boxPath = CGPath(roundedRect: boxRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
+            ctx.addPath(boxPath)
             ctx.setFillColor(NSColor.black.cgColor)
+            ctx.fillPath()
 
+            // Punch out `>` chevron and `_` cursor bar cleanly
             ctx.saveGState()
-            ctx.translateBy(x: center.x, y: center.y)
-            ctx.rotate(by: -32 * .pi / 180)
-            ctx.setLineWidth(1.0)
-            ctx.strokeEllipse(in: CGRect(x: -w * 0.47, y: -h * 0.21, width: w * 0.94, height: h * 0.42))
+            ctx.setBlendMode(.destinationOut)
+            ctx.setStrokeColor(NSColor.black.cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            // `>`
+            ctx.move(to: CGPoint(x: 4.8, y: 11.4))
+            ctx.addLine(to: CGPoint(x: 7.7, y: 9.0))
+            ctx.addLine(to: CGPoint(x: 4.8, y: 6.6))
+            ctx.strokePath()
+
+            // `_`
+            ctx.move(to: CGPoint(x: 9.3, y: 6.6))
+            ctx.addLine(to: CGPoint(x: 13.2, y: 6.6))
+            ctx.strokePath()
             ctx.restoreGState()
 
-            ctx.setLineWidth(1.35)
-            ctx.strokeEllipse(in: CGRect(x: center.x - w * 0.30, y: center.y - h * 0.30, width: w * 0.60, height: h * 0.60))
-
-            let dotR: CGFloat = 1.0
-            let spacing: CGFloat = 2.3
-            ctx.fillEllipse(in: CGRect(x: center.x - spacing - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2))
-            ctx.fillEllipse(in: CGRect(x: center.x - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2))
-            ctx.fillEllipse(in: CGRect(x: center.x + spacing - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2))
             return true
         }
         image.isTemplate = true

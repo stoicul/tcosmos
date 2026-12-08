@@ -18,15 +18,35 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     @Published public var signalNumber: Int32?
     @Published public var failureReport: LaunchFailureReport?
     @Published public var bufferRevision: UInt64 = 0
+    @Published public var commandRunning: Bool = false
+    @Published public var lastCommandExitCode: Int32?
+    @Published public var lastCommandDurationMs: Int?
+    @Published public var unreadActivity: Bool = false
+    @Published public var activityLevel: Double = 0.0
+    @Published public var activityKind: TabActivityKind = .idle
+    @Published public var foregroundProcessSummary: String?
+    @Published public var progress: TerminalProgressState?
+    @Published public var listeningPorts: [UInt16] = []
+    @Published public var gitStatus: GitRepoStatus?
 
     private var masterFD: Int32 = -1
     private let ioQueue = DispatchQueue(label: "dev.tcosmos.pty.io", qos: .userInteractive)
     private let writeLock = NSLock()
     private var startedAt: Date = Date()
+    private var commandStartedAt: Date?
+    private var oscConfirmedCwd: Bool = false
+    private var serverListeningHint: Bool = false
+    private var decayTimer: Timer?
+    private var lastGitCheckAt: Date = .distantPast
+    private var lastGitCheckedPath: String = ""
+    private var gitInspectTask: Task<Void, Never>?
     private var startupExcerpt = Data()
     private var terminatedByManager = false
 
     public var onSessionUpdate: (() -> Void)?
+    public var onOutputReceived: (() -> Void)?
+    public var onFailureReport: ((LaunchFailureReport) -> Void)?
+    public var allProfilesProvider: (() -> [ShellProfile])?
 
     public init(
         id: String = UUID().uuidString,
@@ -72,6 +92,9 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
         var spawnedPID: pid_t = -1
         var spawnErrno: Int32 = 0
 
+        let spawnCols = UInt16(min(max(10, buffer.cols), 500))
+        let spawnRows = UInt16(min(max(4, buffer.rows), 200))
+
         let rc = plan.executable.withCString { exePtr in
             plan.cwd.withCString { cwdPtr in
                 cArgv.withUnsafeBufferPointer { argvBuf in
@@ -83,8 +106,8 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                             argvConst,
                             envpConst,
                             cwdPtr,
-                            plan.cols,
-                            plan.rows,
+                            spawnCols,
+                            spawnRows,
                             &spawnedFD,
                             &spawnedPID,
                             &spawnErrno
@@ -111,10 +134,13 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                 environmentFindings: plan.envDiagnostics.warnings,
                 suggestedRecoveries: LaunchPlannerService.recoverySuggestions(
                     for: profile.shell,
-                    currentMode: plan.envMode
+                    currentMode: plan.envMode,
+                    failedProfileId: profile.id,
+                    allProfiles: allProfilesProvider?() ?? []
                 )
             )
             failureReport = report
+            onFailureReport?(report)
             onDiagnostic(
                 DiagnosticEvent(
                     category: "SessionSpawn",
@@ -130,6 +156,12 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
         masterFD = spawnedFD
         pid = spawnedPID
         state = .running
+
+        let liveCols = UInt16(min(max(10, buffer.cols), 500))
+        let liveRows = UInt16(min(max(4, buffer.rows), 200))
+        if liveCols != spawnCols || liveRows != spawnRows {
+            _ = tcosmos_resize_pty(spawnedFD, liveCols, liveRows)
+        }
 
         onDiagnostic(
             DiagnosticEvent(
@@ -148,6 +180,12 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     public func write(text: String) {
         guard let data = text.data(using: .utf8) else { return }
         write(data: data)
+    }
+
+    public func rerunCommand(_ command: String) {
+        let trimmed = command.trimmingCharacters(in: .newlines)
+        guard !trimmed.isEmpty, state == .running else { return }
+        write(text: trimmed + "\r")
     }
 
     public func write(data: Data) {
@@ -185,12 +223,115 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     }
 
     public func refreshLiveCwd() {
-        guard state == .running, pid > 0 else { return }
+        guard state == .running, pid > 0, !oscConfirmedCwd else { return }
         var buf = [CChar](repeating: 0, count: 4096)
         if tcosmos_proc_cwd(pid, &buf, buf.count) == 0 {
             let path = String(cString: buf)
             if !path.isEmpty && path != cwd.path {
                 cwd = CwdState(path: path, source: .processInspection)
+                onSessionUpdate?()
+            }
+        }
+    }
+
+    public func refreshForegroundProcess() {
+        guard state == .running, pid > 0 else {
+            if activityKind != .idle { activityKind = .idle }
+            if foregroundProcessSummary != nil { foregroundProcessSummary = nil }
+            return
+        }
+        var fgPid: pid_t = -1
+        var nameBuf = [CChar](repeating: 0, count: 256)
+        var cmdBuf = [CChar](repeating: 0, count: 1024)
+        let rc = tcosmos_pty_foreground_process(
+            masterFD,
+            pid,
+            &fgPid,
+            &nameBuf,
+            nameBuf.count,
+            &cmdBuf,
+            cmdBuf.count
+        )
+        let procName = rc == 0 ? String(cString: nameBuf) : nil
+        let cmdline = rc == 0 ? String(cString: cmdBuf) : nil
+        let classified = TabActivityClassifier.classify(
+            processName: procName,
+            cmdline: cmdline,
+            title: title,
+            commandRunning: commandRunning || (fgPid > 0 && fgPid != pid),
+            serverListeningHint: serverListeningHint
+        )
+        if activityKind != classified {
+            activityKind = classified
+        }
+        let summary: String? = {
+            if classified == .idle { return nil }
+            if let cmdline, !cmdline.isEmpty { return cmdline }
+            if let procName, !procName.isEmpty { return procName }
+            return classified.label
+        }()
+        if foregroundProcessSummary != summary {
+            foregroundProcessSummary = summary
+        }
+
+        var portsBuf = [UInt16](repeating: 0, count: 16)
+        var portsCount: Int = 0
+        let prc = tcosmos_pty_listening_ports(pid, &portsBuf, portsBuf.count, &portsCount)
+        let nextPorts = prc == 0 ? Array(portsBuf.prefix(portsCount)) : []
+        if listeningPorts != nextPorts {
+            listeningPorts = nextPorts
+        }
+    }
+
+    public func refreshGitStatus(force: Bool = false) {
+        guard state == .running else { return }
+        let dir = cwd.path
+        guard !dir.isEmpty else { return }
+        let now = Date()
+        if !force && dir == lastGitCheckedPath && now.timeIntervalSince(lastGitCheckAt) < 3.5 {
+            return
+        }
+        lastGitCheckedPath = dir
+        lastGitCheckAt = now
+        gitInspectTask?.cancel()
+        gitInspectTask = Task { [weak self] in
+            let status = await GitContextService.inspect(directory: dir)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.cwd.path == dir else { return }
+                if self.gitStatus != status {
+                    self.gitStatus = status
+                }
+            }
+        }
+    }
+
+    private func recordOutputActivity(byteCount: Int, chunk: Data) {
+        if byteCount > 12, let text = String(data: chunk.prefix(2048), encoding: .utf8) {
+            if TabActivityClassifier.detectServerListeningHint(in: text) {
+                serverListeningHint = true
+            }
+        }
+
+        guard byteCount > 4 else { return }
+        let impulse = min(1.0, log10(Double(byteCount) + 1.0) / 3.8)
+        let next = min(1.0, max(activityLevel * 0.65 + impulse * 0.55, impulse))
+        if abs(next - activityLevel) > 0.01 {
+            activityLevel = next
+        }
+        if decayTimer == nil {
+            decayTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let decayed = self.activityLevel * 0.80
+                    if decayed < 0.02 {
+                        self.activityLevel = 0.0
+                        self.decayTimer?.invalidate()
+                        self.decayTimer = nil
+                    } else {
+                        self.activityLevel = decayed
+                    }
+                }
             }
         }
     }
@@ -228,6 +369,8 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                         }
                         self.parser.feed(chunk, into: self.buffer)
                         self.bufferRevision = self.buffer.revision
+                        self.recordOutputActivity(byteCount: chunk.count, chunk: chunk)
+                        self.onOutputReceived?()
                         self.onSessionUpdate?()
                     }
                 } else if n < 0 && errno == EINTR {
@@ -275,10 +418,13 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                         environmentFindings: self.plan.envDiagnostics.warnings,
                         suggestedRecoveries: LaunchPlannerService.recoverySuggestions(
                             for: self.profile.shell,
-                            currentMode: self.plan.envMode
+                            currentMode: self.plan.envMode,
+                            failedProfileId: self.profile.id,
+                            allProfiles: self.allProfilesProvider?() ?? []
                         )
                     )
                     self.failureReport = report
+                    self.onFailureReport?(report)
                     onDiagnostic(
                         DiagnosticEvent(
                             category: "StartupExit",
@@ -290,6 +436,16 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                     )
                 } else {
                     self.state = .exited
+                    self.activityLevel = 0.0
+                    self.activityKind = .idle
+                    self.serverListeningHint = false
+                    self.foregroundProcessSummary = nil
+                    self.progress = nil
+                    self.listeningPorts = []
+                    self.gitStatus = nil
+                    self.gitInspectTask?.cancel()
+                    self.decayTimer?.invalidate()
+                    self.decayTimer = nil
                     onDiagnostic(
                         DiagnosticEvent(
                             category: "SessionExit",
@@ -313,10 +469,38 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
             }
         case .workingDirectoryChanged(let newPath):
             if !newPath.isEmpty {
+                oscConfirmedCwd = true
                 cwd = CwdState(path: newPath, source: .osc7)
+                refreshGitStatus(force: true)
             }
-        default:
+        case .promptStart:
+            commandRunning = false
+            serverListeningHint = false
+            commandStartedAt = nil
+            progress = nil
+            refreshForegroundProcess()
+            refreshGitStatus(force: true)
+        case .commandStart:
             break
+        case .commandExecuted:
+            commandRunning = true
+            commandStartedAt = Date()
+            refreshForegroundProcess()
+        case .commandFinished(let code):
+            commandRunning = false
+            serverListeningHint = false
+            progress = nil
+            if let code {
+                lastCommandExitCode = code
+            }
+            if let started = commandStartedAt {
+                lastCommandDurationMs = max(0, Int(Date().timeIntervalSince(started) * 1000))
+            }
+            commandStartedAt = nil
+            refreshForegroundProcess()
+            refreshGitStatus(force: true)
+        case .progressChanged(let state):
+            progress = (state.kind == .hidden) ? nil : state
         }
     }
 }

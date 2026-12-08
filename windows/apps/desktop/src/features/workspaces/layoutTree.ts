@@ -13,6 +13,7 @@ export function createTerminalLeaf(
   cwd?: string | null,
   paneId?: string,
   theme?: string | null,
+  textColor?: string | null,
 ): LayoutNode {
   return {
     type: "terminal",
@@ -21,6 +22,7 @@ export function createTerminalLeaf(
     title: null,
     cwd: cwd ?? null,
     theme: theme ?? null,
+    textColor: textColor ?? null,
   };
 }
 
@@ -31,7 +33,7 @@ export function createTerminalLeaf(
 export function cloneLayoutWithFreshIds(
   node: LayoutNode,
   cwdLookup?: (oldPaneId: string) => string | null | undefined,
-): { tree: LayoutNode; paneMapping: Array<{ oldPaneId: string; newPaneId: string; profileId: string; cwd?: string | null; theme?: string | null }> } {
+): { tree: LayoutNode; paneMapping: Array<{ oldPaneId: string; newPaneId: string; profileId: string; cwd?: string | null; theme?: string | null; textColor?: string | null }> } {
   if (node.type === "terminal") {
     const newPaneId = makePaneId();
     const resolvedCwd = cwdLookup?.(node.paneId) ?? node.cwd ?? null;
@@ -42,6 +44,7 @@ export function cloneLayoutWithFreshIds(
       title: node.title ?? null,
       cwd: resolvedCwd,
       theme: node.theme ?? null,
+      textColor: node.textColor ?? null,
     };
     return {
       tree: leaf,
@@ -52,6 +55,7 @@ export function cloneLayoutWithFreshIds(
           profileId: node.profileId,
           cwd: resolvedCwd,
           theme: node.theme ?? null,
+          textColor: node.textColor ?? null,
         },
       ],
     };
@@ -93,7 +97,7 @@ export function splitPane(
       direction,
       ratio: 0.5,
       first: node,
-      second: createTerminalLeaf(newProfileId, newCwd ?? node.cwd, newPaneId, newTheme ?? node.theme),
+      second: createTerminalLeaf(newProfileId, newCwd ?? node.cwd, newPaneId, newTheme ?? node.theme, node.textColor ?? null),
     };
     return { tree: next, newPaneId };
   }
@@ -199,6 +203,21 @@ export function updatePaneTheme(
     ...node,
     first: updatePaneTheme(node.first, paneId, theme),
     second: updatePaneTheme(node.second, paneId, theme),
+  };
+}
+
+export function updatePaneTextColor(
+  node: LayoutNode,
+  paneId: string,
+  textColor: string | null,
+): LayoutNode {
+  if (node.type === "terminal") {
+    return node.paneId === paneId ? { ...node, textColor } : node;
+  }
+  return {
+    ...node,
+    first: updatePaneTextColor(node.first, paneId, textColor),
+    second: updatePaneTextColor(node.second, paneId, textColor),
   };
 }
 

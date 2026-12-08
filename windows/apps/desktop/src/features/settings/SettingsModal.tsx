@@ -1,6 +1,6 @@
 import React from "react";
-import { Settings, X } from "lucide-react";
-import type { AppSettings, BackdropEffect, ClosePolicy } from "../../bridge/types";
+import { ArrowDownCircle, Settings, X } from "lucide-react";
+import type { AmbientEffect, AppSettings, BackdropEffect, ClosePolicy } from "../../bridge/types";
 import { useAppStore } from "../../stores/appStore";
 import { TERMINAL_THEME_LIST } from "../terminal/terminalRegistry";
 
@@ -8,6 +8,49 @@ export const SettingsModal: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setModal = useAppStore((s) => s.setModal);
+  const appVersion = useAppStore((s) => s.appVersion);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
+  const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
+
+  const isBusy =
+    updateStatus.kind === "checking" ||
+    updateStatus.kind === "downloading" ||
+    updateStatus.kind === "extracting" ||
+    updateStatus.kind === "installing";
+
+  const availableRelease =
+    updateStatus.kind === "available" ||
+    updateStatus.kind === "downloading" ||
+    updateStatus.kind === "extracting" ||
+    updateStatus.kind === "installing" ||
+    updateStatus.kind === "failed"
+      ? updateStatus.release
+      : null;
+
+  const updateSummary = (() => {
+    switch (updateStatus.kind) {
+      case "idle":
+        return "Checks GitHub Releases (windows-v*) automatically.";
+      case "checking":
+        return "Checking GitHub Releases...";
+      case "upToDate":
+        return "You are running the latest Windows release.";
+      case "available":
+        return `Update available: ${updateStatus.release.tagName}`;
+      case "downloading": {
+        const pct =
+          updateStatus.progress != null ? `${Math.round(updateStatus.progress * 100)}%` : "...";
+        return `Downloading ${updateStatus.release.tagName} (${pct})...`;
+      }
+      case "extracting":
+        return `Unpacking ${updateStatus.release.tagName}...`;
+      case "installing":
+        return `Installing ${updateStatus.release.tagName} and restarting...`;
+      case "failed":
+        return `Update error: ${updateStatus.message}`;
+    }
+  })();
 
   return (
     <div className="modal-backdrop" onClick={() => setModal({ kind: "none" })}>
@@ -17,7 +60,7 @@ export const SettingsModal: React.FC = () => {
             <Settings size={16} />
             <span>tCosmos Settings — Color Profiles &amp; Transparency</span>
           </h2>
-          <button className="btn-icon" onClick={() => setModal({ kind: "none" })} aria-label="Close">
+          <button className="btn-icon" onClick={() => setModal({ kind: "none" })} title="Close" aria-label="Close">
             <X size={16} />
           </button>
         </div>
@@ -35,6 +78,7 @@ export const SettingsModal: React.FC = () => {
                 <button
                   key={t.id}
                   className={`theme-swatch-pill ${settings.theme === t.id ? "selected" : ""}`}
+                  title={t.label}
                   onClick={() => void updateSettings({ theme: t.id })}
                 >
                   <span
@@ -129,6 +173,46 @@ export const SettingsModal: React.FC = () => {
               Also make sidebar, tab bar &amp; status bar translucent (follows the opacity slider above)
             </label>
 
+            <div className="form-row">
+              <div className="form-field">
+                <label>Ambient Terminal Effect</label>
+                <select
+                  value={settings.ambientEffect ?? "none"}
+                  onChange={(e) =>
+                    void updateSettings({
+                      ambientEffect: e.target.value as AmbientEffect,
+                    })
+                  }
+                >
+                  <option value="none">None</option>
+                  <option value="snowfall">Snowfall</option>
+                </select>
+              </div>
+
+              {(settings.ambientEffect ?? "none") !== "none" && (
+                <div className="form-field">
+                  <label>
+                    Effect Intensity:{" "}
+                    <strong className="mono">
+                      {Math.round((settings.ambientEffectIntensity ?? 0.55) * 100)}%
+                    </strong>
+                  </label>
+                  <input
+                    type="range"
+                    min={15}
+                    max={100}
+                    step={5}
+                    value={Math.round((settings.ambientEffectIntensity ?? 0.55) * 100)}
+                    onChange={(e) =>
+                      void updateSettings({
+                        ambientEffectIntensity: Number(e.target.value) / 100,
+                      })
+                    }
+                  />
+                </div>
+              )}
+            </div>
+
             <div className="form-field">
               <label>Renderer Backend</label>
               <select
@@ -165,7 +249,7 @@ export const SettingsModal: React.FC = () => {
                 value={settings.fontSize}
                 onChange={(e) =>
                   void updateSettings({
-                    fontSize: Math.max(10, Math.min(28, Number(e.target.value) || 14)),
+                    fontSize: Math.max(10, Math.min(28, Number(e.target.value) || 11)),
                   })
                 }
               />
@@ -248,6 +332,44 @@ export const SettingsModal: React.FC = () => {
             />
             Show active shell syntax clarity bar (e.g. CMD vs PowerShell vs Bash)
           </label>
+
+          <div
+            style={{
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-strong)",
+              borderRadius: 8,
+              padding: 12,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <div style={{ fontWeight: 600, fontSize: 12 }}>
+                Software Updates — <span className="mono">v{appVersion}</span>
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{updateSummary}</div>
+            </div>
+            {availableRelease ? (
+              <button
+                className="btn-primary"
+                disabled={isBusy}
+                onClick={() => void installAvailableUpdate()}
+              >
+                <ArrowDownCircle size={13} />
+                <span>Install v{availableRelease.version} &amp; Restart</span>
+              </button>
+            ) : (
+              <button
+                className="btn-secondary"
+                disabled={isBusy}
+                onClick={() => void checkForUpdates(true)}
+              >
+                <span>{updateStatus.kind === "checking" ? "Checking..." : "Check for Updates"}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="modal-footer">

@@ -6,6 +6,7 @@ public struct LaunchRequest: Sendable {
     public let overrideEnvMode: EnvironmentBaseMode?
     public let extraOverlays: [EnvOverlayOp]
     public let recoveryMode: RecoveryMode?
+    public let shellIntegrationEnabled: Bool
     public let cols: UInt16
     public let rows: UInt16
 
@@ -15,6 +16,7 @@ public struct LaunchRequest: Sendable {
         overrideEnvMode: EnvironmentBaseMode? = nil,
         extraOverlays: [EnvOverlayOp] = [],
         recoveryMode: RecoveryMode? = nil,
+        shellIntegrationEnabled: Bool = true,
         cols: UInt16 = 80,
         rows: UInt16 = 24
     ) {
@@ -23,6 +25,7 @@ public struct LaunchRequest: Sendable {
         self.overrideEnvMode = overrideEnvMode
         self.extraOverlays = extraOverlays
         self.recoveryMode = recoveryMode
+        self.shellIntegrationEnabled = shellIntegrationEnabled
         self.cols = cols
         self.rows = rows
     }
@@ -70,7 +73,12 @@ public enum LaunchPlannerService {
         }
     }
 
-    public static func recoverySuggestions(for shell: ShellKind, currentMode: EnvironmentBaseMode) -> [RecoverySuggestion] {
+    public static func recoverySuggestions(
+        for shell: ShellKind,
+        currentMode: EnvironmentBaseMode,
+        failedProfileId: String? = nil,
+        allProfiles: [ShellProfile] = []
+    ) -> [RecoverySuggestion] {
         var list: [RecoverySuggestion] = [
             RecoverySuggestion(
                 label: "Retry Original",
@@ -109,6 +117,18 @@ public enum LaunchPlannerService {
                 mode: .minimalPath
             )
         )
+
+        if let alt = allProfiles.first(where: {
+            $0.available && $0.id != failedProfileId && $0.shell != shell
+        }) {
+            list.append(
+                RecoverySuggestion(
+                    label: "Open \(alt.name) Instead",
+                    description: "Launch \(alt.name) as a separate shell (\(alt.shell.syntaxHint)).",
+                    mode: .alternateProfile(profileId: alt.id)
+                )
+            )
+        }
         return list
     }
 
@@ -143,7 +163,7 @@ public enum LaunchPlannerService {
 
         if let recovery = request.recoveryMode {
             switch recovery {
-            case .retryOriginal:
+            case .retryOriginal, .alternateProfile:
                 break
             case .noProfile:
                 args = noProfileArguments(for: request.profile.shell)
@@ -164,6 +184,15 @@ public enum LaunchPlannerService {
         env["TERM"] = env["TERM"] ?? "xterm-256color"
         env["COLORTERM"] = env["COLORTERM"] ?? "truecolor"
         env["TERM_PROGRAM"] = "tCosmos"
+
+        // Non-intrusive shell integration (never modifies user dotfiles; skipped during recovery).
+        if request.shellIntegrationEnabled && request.recoveryMode == nil {
+            ShellIntegrationService.applyNonIntrusiveIntegration(
+                shell: request.profile.shell,
+                arguments: &args,
+                environment: &env
+            )
+        }
 
         let diagnostics = EnvironmentService.inspect(mode: envMode, overlays: overlays)
 

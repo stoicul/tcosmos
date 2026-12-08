@@ -1,10 +1,27 @@
-import { Terminal, type ITheme } from "@xterm/xterm";
+import { Terminal, type IMarker, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { ipc } from "../../bridge/ipc";
 import type { AppSettings } from "../../bridge/types";
+import {
+  extractCommandFromLine,
+  projectCommandBlocks,
+  type CommandBlockInput,
+  type CommandBlockSnapshot,
+  type VisibleColorSwatch,
+  type VisibleInlineImage,
+} from "./commandBlocks";
+import { parseOsc1337InlineImage } from "./inlineImages";
+import {
+  buildOpenHref,
+  detectLineColors,
+  detectLineLinks,
+  openExternalLink,
+} from "./linksAndColors";
+import { parseOsc94Payload, type TerminalProgressState } from "./oscProgress";
+import { extractListeningPorts } from "./portDetector";
 
 export interface TerminalThemePreset {
   id: string;
@@ -520,24 +537,54 @@ export function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${clamped.toFixed(2)})`;
 }
 
-function resolveXtermTheme(themeId: string | null | undefined, settings: AppSettings): ITheme {
+function resolveXtermTheme(
+  themeId: string | null | undefined,
+  settings: AppSettings,
+  textColor?: string | null,
+): ITheme {
   const preset = getThemePreset(themeId ?? settings.theme);
+  const fgOverride = textColor && textColor.trim().length > 0 ? { foreground: textColor } : {};
   const needsTransparency = settings.terminalOpacity < 0.99 || settings.backdropEffect !== "none";
   if (!needsTransparency) {
-    return preset.xterm;
+    return {
+      ...preset.xterm,
+      ...fgOverride,
+    };
   }
   // When terminal transparency / Windows Acrylic/Mica is active, let the pane container paint
   // the translucent theme background so xterm renders crisply on top.
   return {
     ...preset.xterm,
+    ...fgOverride,
     background: "rgba(0, 0, 0, 0)",
   };
+}
+
+interface TrackedXtermBlock {
+  id: string;
+  promptMarker: IMarker;
+  commandStartLine: number | null;
+  commandStartCol: number | null;
+  outputStartMarker: IMarker | null;
+  endMarker: IMarker | null;
+  exitCode: number | null;
+  isRunning: boolean;
+  hasExecuted: boolean;
+  commandText: string | null;
+}
+
+interface TrackedXtermImage {
+  id: string;
+  marker: IMarker;
+  dataUrl: string;
+  name: string | null;
 }
 
 export interface LiveTerminalEntry {
   paneId: string;
   sessionId: string | null;
   themeId: string | null;
+  textColor: string | null;
   terminal: Terminal;
   fitAddon: FitAddon;
   searchAddon: SearchAddon;
@@ -547,13 +594,44 @@ export interface LiveTerminalEntry {
   lastRows: number;
   resizeTimer: number | null;
   onMultilinePaste?: (text: string) => void;
+  blocks: TrackedXtermBlock[];
+  activeBlockId: string | null;
+  images: TrackedXtermImage[];
+  lastOutputAt: number;
+  activityLevel: number;
+  blockListeners: Set<(snapshot: CommandBlockSnapshot) => void>;
+  blockEmitRaf: number | null;
+  linkHoverListeners: Set<(hint: string | null) => void>;
 }
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 class TerminalRegistry {
   private entries = new Map<string, LiveTerminalEntry>();
   private settings: AppSettings | null = null;
+  private onProgressChange: ((paneId: string, progress: TerminalProgressState | null) => void) | null = null;
+  private cwdResolver: ((paneId: string) => string | null) | null = null;
+  private inputHandler: ((paneId: string, bytes: Uint8Array) => void) | null = null;
+  private onPortsDetected: ((paneId: string, ports: number[]) => void) | null = null;
+
+  setProgressHandler(
+    handler: ((paneId: string, progress: TerminalProgressState | null) => void) | null,
+  ): void {
+    this.onProgressChange = handler;
+  }
+
+  setCwdResolver(resolver: ((paneId: string) => string | null) | null): void {
+    this.cwdResolver = resolver;
+  }
+
+  setInputHandler(handler: ((paneId: string, bytes: Uint8Array) => void) | null): void {
+    this.inputHandler = handler;
+  }
+
+  setPortsHandler(handler: ((paneId: string, ports: number[]) => void) | null): void {
+    this.onPortsDetected = handler;
+  }
 
   get(paneId: string): LiveTerminalEntry | undefined {
     return this.entries.get(paneId);
@@ -564,6 +642,7 @@ class TerminalRegistry {
     settings: AppSettings,
     themeId?: string | null,
     onMultilinePaste?: (text: string) => void,
+    textColor?: string | null,
   ): LiveTerminalEntry {
     this.settings = settings;
     const existing = this.entries.get(paneId);
@@ -572,10 +651,14 @@ class TerminalRegistry {
       if (themeId !== undefined && existing.themeId !== themeId) {
         this.applyPaneTheme(paneId, themeId, settings);
       }
+      if (textColor !== undefined && existing.textColor !== textColor) {
+        this.applyPaneTextColor(paneId, textColor, settings);
+      }
       return existing;
     }
 
     const effectiveThemeId = themeId ?? null;
+    const effectiveTextColor = textColor ?? null;
     const terminal = new Terminal({
       allowProposedApi: true,
       allowTransparency: true,
@@ -584,10 +667,23 @@ class TerminalRegistry {
       fontSize: settings.fontSize,
       lineHeight: settings.lineHeight,
       scrollback: settings.scrollbackLines,
-      theme: resolveXtermTheme(effectiveThemeId, settings),
+      theme: resolveXtermTheme(effectiveThemeId, settings, effectiveTextColor),
       screenReaderMode: false,
       windowsPty: {
         backend: "conpty",
+      },
+      linkHandler: {
+        activate: (ev, text) => {
+          if (ev.ctrlKey || ev.metaKey) {
+            openExternalLink(text);
+          }
+        },
+        hover: (_ev, text) => {
+          this.notifyLinkHover(paneId, text);
+        },
+        leave: () => {
+          this.notifyLinkHover(paneId, null);
+        },
       },
     });
 
@@ -604,6 +700,7 @@ class TerminalRegistry {
       paneId,
       sessionId: null,
       themeId: effectiveThemeId,
+      textColor: effectiveTextColor,
       terminal,
       fitAddon,
       searchAddon,
@@ -613,6 +710,14 @@ class TerminalRegistry {
       lastRows: 30,
       resizeTimer: null,
       onMultilinePaste,
+      blocks: [],
+      activeBlockId: null,
+      images: [],
+      lastOutputAt: 0,
+      activityLevel: 0,
+      blockListeners: new Set(),
+      blockEmitRaf: null,
+      linkHoverListeners: new Set(),
     };
 
     terminal.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
@@ -632,9 +737,18 @@ class TerminalRegistry {
       }
 
       if (
-        (ev.ctrlKey && ev.shiftKey && (ev.code === "KeyP" || ev.code === "KeyF" || ev.code === "KeyD")) ||
+        (ev.ctrlKey && ev.shiftKey && (ev.code === "KeyP" || ev.code === "KeyF" || ev.code === "KeyD" || ev.code === "KeyZ" || ev.code === "KeyB" || ev.code === "KeyO")) ||
         (ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.code === "KeyB")
       ) {
+        return false;
+      }
+
+      if (ev.ctrlKey && ev.shiftKey && ev.code === "ArrowUp") {
+        this.jumpPreviousPrompt(paneId);
+        return false;
+      }
+      if (ev.ctrlKey && ev.shiftKey && ev.code === "ArrowDown") {
+        this.jumpNextPrompt(paneId);
         return false;
       }
 
@@ -651,17 +765,99 @@ class TerminalRegistry {
     });
 
     terminal.onData((data) => {
-      if (!entry.sessionId) return;
-      void ipc.sessionsInput(entry.sessionId, encoder.encode(data));
+      const bytes = encoder.encode(data);
+      if (this.inputHandler) {
+        this.inputHandler(paneId, bytes);
+      } else if (entry.sessionId) {
+        void ipc.sessionsInput(entry.sessionId, bytes);
+      }
     });
 
     terminal.onBinary((data) => {
-      if (!entry.sessionId) return;
       const bytes = new Uint8Array(data.length);
       for (let i = 0; i < data.length; i++) {
         bytes[i] = data.charCodeAt(i) & 0xff;
       }
-      void ipc.sessionsInput(entry.sessionId, bytes);
+      if (this.inputHandler) {
+        this.inputHandler(paneId, bytes);
+      } else if (entry.sessionId) {
+        void ipc.sessionsInput(entry.sessionId, bytes);
+      }
+    });
+
+    terminal.parser.registerOscHandler(9, (data) => {
+      const parsed = parseOsc94Payload(data);
+      if (!parsed) return false;
+      this.onProgressChange?.(paneId, parsed.kind === "hidden" ? null : parsed);
+      return true;
+    });
+
+    terminal.parser.registerOscHandler(133, (data) => {
+      this.handleOsc133BlockMark(entry, data);
+      return true;
+    });
+
+    terminal.parser.registerOscHandler(1337, (data) => {
+      const parsed = parseOsc1337InlineImage(data);
+      if (!parsed) return false;
+      const marker = terminal.registerMarker(0);
+      if (!marker) return true;
+      entry.images.push({
+        id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        marker,
+        dataUrl: parsed.dataUrl,
+        name: parsed.name,
+      });
+      if (entry.images.length > 16) {
+        const evicted = entry.images.shift();
+        if (evicted && !evicted.marker.isDisposed) evicted.marker.dispose();
+      }
+      this.scheduleBlockSnapshot(entry);
+      return true;
+    });
+
+    terminal.onScroll(() => {
+      this.scheduleBlockSnapshot(entry);
+    });
+
+    terminal.onWriteParsed(() => {
+      this.scheduleBlockSnapshot(entry);
+    });
+
+    terminal.registerLinkProvider({
+      provideLinks: (bufferLineNumber, callback) => {
+        const line = terminal.buffer.active.getLine(bufferLineNumber - 1);
+        if (!line) {
+          callback(undefined);
+          return;
+        }
+        const text = line.translateToString(true);
+        const detected = detectLineLinks(text);
+        if (detected.length === 0) {
+          callback(undefined);
+          return;
+        }
+        callback(
+          detected.map((link) => ({
+            text: link.displayText,
+            range: {
+              start: { x: link.startCol + 1, y: bufferLineNumber },
+              end: { x: link.endCol + 1, y: bufferLineNumber },
+            },
+            activate: (ev) => {
+              if (!ev.ctrlKey && !ev.metaKey) return;
+              const cwd = this.cwdResolver?.(paneId) ?? null;
+              openExternalLink(buildOpenHref(link, cwd));
+            },
+            hover: () => {
+              this.notifyLinkHover(paneId, link.displayText);
+            },
+            leave: () => {
+              this.notifyLinkHover(paneId, null);
+            },
+          })),
+        );
+      },
     });
 
     this.entries.set(paneId, entry);
@@ -673,8 +869,9 @@ class TerminalRegistry {
     hostEl: HTMLDivElement,
     settings: AppSettings,
     themeId?: string | null,
+    textColor?: string | null,
   ): { cols: number; rows: number } {
-    const entry = this.ensure(paneId, settings, themeId);
+    const entry = this.ensure(paneId, settings, themeId, undefined, textColor);
     if (entry.container !== hostEl) {
       hostEl.innerHTML = "";
       if (!entry.terminal.element) {
@@ -719,8 +916,19 @@ class TerminalRegistry {
     if (!entry || !activeSettings) return;
     entry.themeId = themeId;
     this.syncWebglRenderer(entry, activeSettings);
-    entry.terminal.options.theme = resolveXtermTheme(themeId, activeSettings);
+    entry.terminal.options.theme = resolveXtermTheme(themeId, activeSettings, entry.textColor);
     // Force full terminal redraw so background alpha changes appear immediately.
+    if (entry.terminal.rows > 0) {
+      entry.terminal.refresh(0, entry.terminal.rows - 1);
+    }
+  }
+
+  applyPaneTextColor(paneId: string, textColor: string | null, settings?: AppSettings): void {
+    const entry = this.entries.get(paneId);
+    const activeSettings = settings ?? this.settings;
+    if (!entry || !activeSettings) return;
+    entry.textColor = textColor;
+    entry.terminal.options.theme = resolveXtermTheme(entry.themeId, activeSettings, textColor);
     if (entry.terminal.rows > 0) {
       entry.terminal.refresh(0, entry.terminal.rows - 1);
     }
@@ -739,6 +947,21 @@ class TerminalRegistry {
       void ipc.sessionsAck(sessionId, endOffset);
       return;
     }
+    if (bytes.length > 4) {
+      const now = performance.now();
+      const elapsedSec = entry.lastOutputAt > 0 ? Math.max(0, (now - entry.lastOutputAt) / 1000) : 0;
+      const decayed = entry.activityLevel * Math.exp(-elapsedSec * 1.8);
+      const impulse = Math.min(1, Math.log10(bytes.length + 1) / 3.8);
+      entry.activityLevel = Math.min(1, Math.max(decayed * 0.65 + impulse * 0.55, impulse));
+      entry.lastOutputAt = now;
+    }
+    if (this.onPortsDetected && bytes.length > 8) {
+      const text = decoder.decode(bytes);
+      const detected = extractListeningPorts(text);
+      if (detected.length > 0) {
+        this.onPortsDetected(paneId, detected);
+      }
+    }
     entry.terminal.write(bytes, () => {
       void ipc.sessionsAck(sessionId, endOffset);
     });
@@ -754,8 +977,358 @@ class TerminalRegistry {
   reset(paneId: string): void {
     const entry = this.entries.get(paneId);
     if (entry) {
+      this.clearBlocks(entry);
       entry.terminal.reset();
     }
+  }
+
+  private clearBlocks(entry: LiveTerminalEntry): void {
+    for (const b of entry.blocks) {
+      if (!b.promptMarker.isDisposed) b.promptMarker.dispose();
+      if (b.outputStartMarker && !b.outputStartMarker.isDisposed) b.outputStartMarker.dispose();
+      if (b.endMarker && !b.endMarker.isDisposed) b.endMarker.dispose();
+    }
+    for (const img of entry.images) {
+      if (!img.marker.isDisposed) img.marker.dispose();
+    }
+    entry.images = [];
+    entry.blocks = [];
+    entry.activeBlockId = null;
+    this.scheduleBlockSnapshot(entry);
+  }
+
+  private handleOsc133BlockMark(entry: LiveTerminalEntry, raw: string): void {
+    const term = entry.terminal;
+    if (term.buffer.active.type === "alternate") return;
+
+    const parts = raw.split(";");
+    const kind = parts[0]?.trim();
+    if (!kind) return;
+
+    if (kind === "A") {
+      const current = entry.activeBlockId
+        ? entry.blocks.find((b) => b.id === entry.activeBlockId)
+        : undefined;
+      const curAbsLine = term.buffer.active.baseY + term.buffer.active.cursorY;
+      if (current && current.isRunning) {
+        current.isRunning = false;
+        current.endMarker = term.registerMarker(-1) ?? term.registerMarker(0) ?? null;
+      } else if (current && !current.hasExecuted && current.promptMarker.line === curAbsLine) {
+        return;
+      }
+      const promptMarker = term.registerMarker(0);
+      if (!promptMarker) return;
+      const id = `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      entry.blocks.push({
+        id,
+        promptMarker,
+        commandStartLine: null,
+        commandStartCol: null,
+        outputStartMarker: null,
+        endMarker: null,
+        exitCode: null,
+        isRunning: false,
+        hasExecuted: false,
+        commandText: null,
+      });
+      if (entry.blocks.length > 400) {
+        const evicted = entry.blocks.shift();
+        if (evicted) {
+          if (!evicted.promptMarker.isDisposed) evicted.promptMarker.dispose();
+          if (evicted.outputStartMarker && !evicted.outputStartMarker.isDisposed) {
+            evicted.outputStartMarker.dispose();
+          }
+          if (evicted.endMarker && !evicted.endMarker.isDisposed) evicted.endMarker.dispose();
+        }
+      }
+      entry.activeBlockId = id;
+      this.scheduleBlockSnapshot(entry);
+      return;
+    }
+
+    if (kind === "B") {
+      let current = entry.activeBlockId
+        ? entry.blocks.find((b) => b.id === entry.activeBlockId)
+        : undefined;
+      if (!current) {
+        const promptMarker = term.registerMarker(0);
+        if (!promptMarker) return;
+        const id = `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        current = {
+          id,
+          promptMarker,
+          commandStartLine: null,
+          commandStartCol: null,
+          outputStartMarker: null,
+          endMarker: null,
+          exitCode: null,
+          isRunning: false,
+          hasExecuted: false,
+          commandText: null,
+        };
+        entry.blocks.push(current);
+        entry.activeBlockId = id;
+      }
+      current.commandStartLine = term.buffer.active.baseY + term.buffer.active.cursorY;
+      current.commandStartCol = term.buffer.active.cursorX;
+      return;
+    }
+
+    if (kind === "C") {
+      let current = entry.activeBlockId
+        ? entry.blocks.find((b) => b.id === entry.activeBlockId)
+        : undefined;
+      if (!current) {
+        const promptMarker = term.registerMarker(-1) ?? term.registerMarker(0);
+        if (!promptMarker) return;
+        const id = `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        current = {
+          id,
+          promptMarker,
+          commandStartLine: null,
+          commandStartCol: null,
+          outputStartMarker: null,
+          endMarker: null,
+          exitCode: null,
+          isRunning: false,
+          hasExecuted: false,
+          commandText: null,
+        };
+        entry.blocks.push(current);
+        entry.activeBlockId = id;
+      }
+      const outMarker = term.registerMarker(0);
+      current.outputStartMarker = outMarker ?? null;
+      current.isRunning = true;
+      current.hasExecuted = true;
+      current.commandText = this.extractBufferCommand(term, current);
+      this.scheduleBlockSnapshot(entry);
+      return;
+    }
+
+    if (kind === "D") {
+      const current = entry.activeBlockId
+        ? entry.blocks.find((b) => b.id === entry.activeBlockId)
+        : undefined;
+      if (!current) return;
+      const code = parts[1] !== undefined ? Number.parseInt(parts[1], 10) : NaN;
+      current.exitCode = Number.isFinite(code) ? code : null;
+      current.isRunning = false;
+      const cursorAtLineStart = term.buffer.active.cursorX === 0;
+      const endOffset =
+        cursorAtLineStart && current.outputStartMarker && current.outputStartMarker.line < term.buffer.active.baseY + term.buffer.active.cursorY
+          ? -1
+          : 0;
+      current.endMarker = term.registerMarker(endOffset) ?? term.registerMarker(0) ?? null;
+      this.scheduleBlockSnapshot(entry);
+    }
+  }
+
+  private extractBufferCommand(term: Terminal, block: TrackedXtermBlock): string | null {
+    const buf = term.buffer.active;
+    const promptLine = block.promptMarker.isDisposed ? -1 : block.promptMarker.line;
+    const curLine = buf.baseY + buf.cursorY;
+
+    if (block.commandStartLine !== null && block.commandStartLine >= 0) {
+      const startLine = block.commandStartLine;
+      const endLine = Math.max(startLine, curLine - (buf.cursorX === 0 ? 1 : 0));
+      const chunks: string[] = [];
+      for (let r = startLine; r <= endLine; r++) {
+        const lineText = buf.getLine(r)?.translateToString(true) ?? "";
+        chunks.push(r === startLine && block.commandStartCol ? lineText.slice(block.commandStartCol) : lineText);
+      }
+      const joined = chunks.join(" ").trim();
+      if (joined.length > 0) return joined;
+    }
+
+    if (promptLine < 0) return null;
+    const checkLine = Math.max(promptLine, curLine - 1);
+    const raw = buf.getLine(checkLine)?.translateToString(true) ?? "";
+    return extractCommandFromLine(raw);
+  }
+
+  private scheduleBlockSnapshot(entry: LiveTerminalEntry): void {
+    if (entry.blockEmitRaf !== null) return;
+    entry.blockEmitRaf = window.requestAnimationFrame(() => {
+      entry.blockEmitRaf = null;
+      const snap = this.buildBlockSnapshot(entry);
+      for (const listener of entry.blockListeners) {
+        listener(snap);
+      }
+    });
+  }
+
+  private buildBlockSnapshot(entry: LiveTerminalEntry): CommandBlockSnapshot {
+    const term = entry.terminal;
+    if (term.buffer.active.type === "alternate") {
+      return { rails: [], ticks: [], stickyBlock: null };
+    }
+    entry.blocks = entry.blocks.filter((b) => !b.promptMarker.isDisposed && b.promptMarker.line >= 0);
+    const inputs: CommandBlockInput[] = entry.blocks.map((b) => ({
+      id: b.id,
+      promptLine: b.promptMarker.line,
+      endLine: b.endMarker && !b.endMarker.isDisposed && b.endMarker.line >= 0 ? b.endMarker.line : null,
+      exitCode: b.exitCode,
+      isRunning: b.isRunning,
+      hasExecuted: b.hasExecuted,
+      commandText: b.commandText,
+    }));
+    const buf = term.buffer.active;
+    const snap = projectCommandBlocks(inputs, buf.viewportY, term.rows, buf.length);
+    const colorSwatches: VisibleColorSwatch[] = [];
+    const safeCols = Math.max(1, term.cols);
+    const safeRows = Math.max(1, term.rows);
+    for (let vr = 0; vr < safeRows; vr++) {
+      const absLine = buf.viewportY + vr;
+      const lineStr = buf.getLine(absLine)?.translateToString(true);
+      if (!lineStr) continue;
+      const matches = detectLineColors(lineStr);
+      for (const m of matches) {
+        const hasLeadingSpace = m.startCol > 0 && lineStr[m.startCol - 1] === " ";
+        colorSwatches.push({
+          key: `${absLine}-${m.startCol}`,
+          visualRow: vr,
+          startCol: m.startCol,
+          endCol: m.endCol,
+          hasLeadingSpace,
+          cssColor: m.cssColor,
+          rows: safeRows,
+          cols: safeCols,
+        });
+      }
+    }
+    snap.colorSwatches = colorSwatches;
+
+    if (term.buffer.active.type !== "alternate" && entry.images.length > 0) {
+      entry.images = entry.images.filter((img) => !img.marker.isDisposed && img.marker.line >= 0);
+      const visibleImages: VisibleInlineImage[] = [];
+      for (const img of entry.images) {
+        const line = img.marker.line;
+        if (line >= buf.viewportY && line < buf.viewportY + safeRows) {
+          visibleImages.push({
+            id: img.id,
+            visualRow: line - buf.viewportY,
+            rows: safeRows,
+            dataUrl: img.dataUrl,
+            name: img.name,
+          });
+        }
+      }
+      snap.inlineImages = visibleImages;
+    }
+
+    return snap;
+  }
+
+  getActivityLevel(paneId: string): number {
+    const entry = this.entries.get(paneId);
+    if (!entry || entry.lastOutputAt <= 0) return 0;
+    const elapsedSec = Math.max(0, (performance.now() - entry.lastOutputAt) / 1000);
+    const level = entry.activityLevel * Math.exp(-elapsedSec * 1.8);
+    return level < 0.02 ? 0 : level;
+  }
+
+  dismissInlineImage(paneId: string, imageId: string): void {
+    const entry = this.entries.get(paneId);
+    if (!entry) return;
+    const idx = entry.images.findIndex((img) => img.id === imageId);
+    if (idx < 0) return;
+    const [removed] = entry.images.splice(idx, 1);
+    if (removed && !removed.marker.isDisposed) {
+      removed.marker.dispose();
+    }
+    this.scheduleBlockSnapshot(entry);
+  }
+
+  private notifyLinkHover(paneId: string, hint: string | null): void {
+    const entry = this.entries.get(paneId);
+    if (!entry) return;
+    for (const listener of entry.linkHoverListeners) {
+      listener(hint);
+    }
+  }
+
+  subscribeLinkHover(paneId: string, listener: (hint: string | null) => void): () => void {
+    const entry = this.entries.get(paneId);
+    if (!entry) return () => {};
+    entry.linkHoverListeners.add(listener);
+    return () => {
+      entry.linkHoverListeners.delete(listener);
+    };
+  }
+
+  subscribeBlocks(paneId: string, listener: (snapshot: CommandBlockSnapshot) => void): () => void {
+    const entry = this.entries.get(paneId);
+    if (!entry) return () => {};
+    entry.blockListeners.add(listener);
+    listener(this.buildBlockSnapshot(entry));
+    return () => {
+      entry.blockListeners.delete(listener);
+    };
+  }
+
+  scrollToLine(paneId: string, line: number): void {
+    const entry = this.entries.get(paneId);
+    if (!entry) return;
+    entry.terminal.scrollToLine(Math.max(0, line));
+    this.scheduleBlockSnapshot(entry);
+  }
+
+  jumpPreviousPrompt(paneId: string): void {
+    const entry = this.entries.get(paneId);
+    if (!entry || entry.terminal.buffer.active.type === "alternate") return;
+    const viewportTop = entry.terminal.buffer.active.viewportY;
+    const valid = entry.blocks.filter((b) => !b.promptMarker.isDisposed && b.promptMarker.line >= 0);
+    for (let i = valid.length - 1; i >= 0; i--) {
+      if (valid[i].promptMarker.line < viewportTop) {
+        this.scrollToLine(paneId, valid[i].promptMarker.line);
+        return;
+      }
+    }
+  }
+
+  jumpNextPrompt(paneId: string): void {
+    const entry = this.entries.get(paneId);
+    if (!entry || entry.terminal.buffer.active.type === "alternate") return;
+    const viewportTop = entry.terminal.buffer.active.viewportY;
+    const valid = entry.blocks.filter((b) => !b.promptMarker.isDisposed && b.promptMarker.line >= 0);
+    const next = valid.find((b) => b.promptMarker.line > viewportTop);
+    if (next) {
+      this.scrollToLine(paneId, next.promptMarker.line);
+    } else {
+      entry.terminal.scrollToBottom();
+      this.scheduleBlockSnapshot(entry);
+    }
+  }
+
+  getBlockOutputText(paneId: string, blockId: string): string {
+    const entry = this.entries.get(paneId);
+    if (!entry) return "";
+    const block = entry.blocks.find((b) => b.id === blockId);
+    if (!block || block.promptMarker.isDisposed) return "";
+    const buf = entry.terminal.buffer.active;
+    const start =
+      block.outputStartMarker && !block.outputStartMarker.isDisposed
+        ? block.outputStartMarker.line
+        : block.promptMarker.line + 1;
+    const end =
+      block.endMarker && !block.endMarker.isDisposed
+        ? block.endMarker.line
+        : buf.length - 1;
+    if (end < start) return "";
+    const lines: string[] = [];
+    for (let r = Math.max(0, start); r <= Math.min(buf.length - 1, end); r++) {
+      lines.push(buf.getLine(r)?.translateToString(true) ?? "");
+    }
+    return lines.join("\n").trimEnd();
+  }
+
+  rerunCommand(paneId: string, commandText: string): void {
+    const entry = this.entries.get(paneId);
+    if (!entry || !entry.sessionId) return;
+    const trimmed = commandText.replace(/[\r\n]+$/, "");
+    if (!trimmed) return;
+    void ipc.sessionsInput(entry.sessionId, encoder.encode(`${trimmed}\r`));
   }
 
   fit(paneId: string): { cols: number; rows: number } {
@@ -826,6 +1399,21 @@ class TerminalRegistry {
     return entry.searchAddon.findPrevious(query);
   }
 
+  getTailPreviewLines(paneId: string, maxLines = 5): string[] {
+    const entry = this.entries.get(paneId);
+    if (!entry || maxLines <= 0) return [];
+    const buf = entry.terminal.buffer.active;
+    const out: string[] = [];
+    for (let r = buf.length - 1; r >= 0; r--) {
+      const text = buf.getLine(r)?.translateToString(true)?.trimEnd() ?? "";
+      if (text.length > 0) {
+        out.push(text);
+        if (out.length >= maxLines) break;
+      }
+    }
+    return out.reverse();
+  }
+
   applySettings(settings: AppSettings): void {
     this.settings = settings;
     for (const entry of this.entries.values()) {
@@ -834,7 +1422,7 @@ class TerminalRegistry {
       entry.terminal.options.lineHeight = settings.lineHeight;
       entry.terminal.options.scrollback = settings.scrollbackLines;
       this.syncWebglRenderer(entry, settings);
-      entry.terminal.options.theme = resolveXtermTheme(entry.themeId, settings);
+      entry.terminal.options.theme = resolveXtermTheme(entry.themeId, settings, entry.textColor);
       if (entry.terminal.rows > 0) {
         entry.terminal.refresh(0, entry.terminal.rows - 1);
       }
@@ -848,6 +1436,12 @@ class TerminalRegistry {
     if (entry.resizeTimer !== null) {
       window.clearTimeout(entry.resizeTimer);
     }
+    if (entry.blockEmitRaf !== null) {
+      window.cancelAnimationFrame(entry.blockEmitRaf);
+    }
+    this.clearBlocks(entry);
+    entry.blockListeners.clear();
+    entry.linkHoverListeners.clear();
     entry.webglAddon?.dispose();
     entry.terminal.dispose();
     this.entries.delete(paneId);

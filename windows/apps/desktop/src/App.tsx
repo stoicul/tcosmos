@@ -1,9 +1,10 @@
 import React, { useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minimize2, Plus, X } from "lucide-react";
+import { Minimize2, Plus, Radio, X } from "lucide-react";
 import { isTauriRuntime } from "./bridge/ipc";
 import { shellSyntaxHint } from "./bridge/types";
 import { CommandPalette } from "./components/CommandPalette";
+import { ExposeModal } from "./components/ExposeModal";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
@@ -11,6 +12,8 @@ import { DoctorModal } from "./features/diagnostics/DoctorModal";
 import { EnvironmentInspectorModal } from "./features/diagnostics/EnvironmentInspectorModal";
 import { ProfileEditorModal } from "./features/profiles/ProfileEditorModal";
 import { SettingsModal } from "./features/settings/SettingsModal";
+import { TerminalPane } from "./features/terminal/TerminalPane";
+import { collectPaneIds, findPaneLeaf } from "./features/workspaces/layoutTree";
 import { SplitTreeView } from "./features/workspaces/SplitTreeView";
 import { useAppStore } from "./stores/appStore";
 
@@ -20,6 +23,8 @@ export const App: React.FC = () => {
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
   const focusedPaneId = useAppStore((s) => s.focusedPaneId);
   const panes = useAppStore((s) => s.panes);
+  const zoomedPaneByTabId = useAppStore((s) => s.zoomedPaneByTabId);
+  const broadcastPaneIdsByTabId = useAppStore((s) => s.broadcastPaneIdsByTabId);
   const settings = useAppStore((s) => s.settings);
   const focusMode = useAppStore((s) => s.focusMode);
   const modal = useAppStore((s) => s.modal);
@@ -30,12 +35,31 @@ export const App: React.FC = () => {
   const setModal = useAppStore((s) => s.setModal);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleFocusMode = useAppStore((s) => s.toggleFocusMode);
+  const togglePaneZoom = useAppStore((s) => s.togglePaneZoom);
+  const toggleTabBroadcast = useAppStore((s) => s.toggleTabBroadcast);
   const dismissFirstRunHint = useAppStore((s) => s.dismissFirstRunHint);
   const syncLiveCwdsAndPersist = useAppStore((s) => s.syncLiveCwdsAndPersist);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Check for new GitHub Releases shortly after startup and every 10 minutes in the background.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const startupTimer = window.setTimeout(() => {
+      void checkForUpdates(false);
+    }, 2_000);
+    const intervalTimer = window.setInterval(() => {
+      void checkForUpdates(false);
+    }, 10 * 60_000);
+
+    return () => {
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [checkForUpdates]);
 
   // Periodically snapshot live process CWDs (Win32 PEB fallback) and flush right before window close.
   useEffect(() => {
@@ -80,16 +104,35 @@ export const App: React.FC = () => {
       } else if (e.ctrlKey && e.shiftKey && e.code === "KeyD") {
         e.preventDefault();
         void duplicateTab();
+      } else if (e.ctrlKey && e.shiftKey && e.code === "KeyZ") {
+        e.preventDefault();
+        togglePaneZoom();
+      } else if (e.ctrlKey && e.shiftKey && e.code === "KeyB") {
+        e.preventDefault();
+        toggleTabBroadcast();
+      } else if (e.ctrlKey && e.shiftKey && e.code === "KeyO") {
+        e.preventDefault();
+        setModal(modal.kind === "expose" ? { kind: "none" } : { kind: "expose" });
       } else if (e.key === "Escape" && modal.kind !== "none") {
         setModal({ kind: "none" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modal.kind, setModal, toggleSidebar, duplicateTab]);
+  }, [modal.kind, setModal, toggleSidebar, duplicateTab, togglePaneZoom, toggleTabBroadcast]);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
   const activeTab = activeWorkspace?.tabs.find((t) => t.tabId === activeWorkspace.activeTabId);
+  const activeTabPaneIds = activeTab ? collectPaneIds(activeTab.layout) : [];
+  const rawZoomedId = activeTab ? zoomedPaneByTabId[activeTab.tabId] : undefined;
+  const zoomedLeaf =
+    activeTab && activeTabPaneIds.length > 1 && rawZoomedId && activeTabPaneIds.includes(rawZoomedId)
+      ? findPaneLeaf(activeTab.layout, rawZoomedId)
+      : null;
+  const activeBroadcastPaneIds =
+    activeTab && activeTabPaneIds.length > 1
+      ? (broadcastPaneIdsByTabId[activeTab.tabId] ?? []).filter((id) => activeTabPaneIds.includes(id))
+      : [];
   const focusedPane = focusedPaneId ? panes[focusedPaneId] : undefined;
   const isTerminalTranslucent =
     settings.backdropEffect !== "none" ||
@@ -126,9 +169,45 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {activeBroadcastPaneIds.length > 1 && !focusMode && (
+            <div className="broadcast-banner">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Radio size={13} />
+                <strong>Broadcast Input Active:</strong>
+                <span>Typing is mirrored across {activeBroadcastPaneIds.length} synced panes.</span>
+              </span>
+              <button
+                className="btn-secondary"
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                onClick={toggleTabBroadcast}
+              >
+                Stop Broadcast (Ctrl+Shift+B)
+              </button>
+            </div>
+          )}
+
           <div className="pane-stage">
             {activeTab ? (
-              <SplitTreeView key={activeTab.tabId} node={activeTab.layout} />
+              zoomedLeaf ? (
+                <>
+                  <TerminalPane
+                    key={zoomedLeaf.paneId}
+                    paneId={zoomedLeaf.paneId}
+                    profileId={zoomedLeaf.profileId}
+                    initialTheme={zoomedLeaf.theme}
+                  />
+                  <button
+                    className="pane-zoom-pill"
+                    title={`Restore all ${activeTabPaneIds.length} split panes (Ctrl+Shift+Z)`}
+                    onClick={() => togglePaneZoom(zoomedLeaf.paneId)}
+                  >
+                    <Minimize2 size={12} />
+                    <span>Zoomed (1 of {activeTabPaneIds.length}) · Ctrl+Shift+Z</span>
+                  </button>
+                </>
+              ) : (
+                <SplitTreeView key={activeTab.tabId} node={activeTab.layout} />
+              )
             ) : (
               <div
                 style={{
@@ -168,6 +247,7 @@ export const App: React.FC = () => {
       {!focusMode && <StatusBar />}
 
       {modal.kind === "commandPalette" && <CommandPalette />}
+      {modal.kind === "expose" && <ExposeModal />}
       {modal.kind === "envInspector" && (
         <EnvironmentInspectorModal
           initialMode={modal.initialMode}

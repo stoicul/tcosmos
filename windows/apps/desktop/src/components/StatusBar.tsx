@@ -40,6 +40,7 @@ export const StatusBar: React.FC = () => {
         {pane && (
           <button
             className="btn-icon"
+            title="Open Environment Inspector"
             style={{ padding: "1px 6px", fontSize: 11 }}
             onClick={() =>
               setModal({
@@ -63,6 +64,7 @@ export const StatusBar: React.FC = () => {
 
         <button
           className="btn-icon"
+          title="Open System Doctor"
           style={{ padding: "1px 6px", fontSize: 11 }}
           onClick={() => setModal({ kind: "doctor" })}
         >

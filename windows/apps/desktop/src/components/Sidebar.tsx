@@ -60,56 +60,61 @@ export const Sidebar: React.FC = () => {
   if (!settings.showSidebar) {
     return (
       <aside className="sidebar-collapsed-rail" aria-label="Collapsed Sidebar Rail">
-        <button
-          className="btn-icon"
-          title="Expand Left Panel (Ctrl+B)"
-          onClick={toggleSidebar}
-        >
-          <PanelLeftOpen size={15} />
-        </button>
-        <button
-          className="btn-icon"
-          title="New Default Shell Tab"
-          onClick={() => void openNewTab()}
-        >
-          <Plus size={15} />
-        </button>
-        <button
-          className="btn-icon"
-          title="Command Palette (Ctrl+Shift+P)"
-          onClick={() => setModal({ kind: "commandPalette" })}
-        >
-          <Search size={14} />
-        </button>
-        <div style={{ flex: 1 }} />
-        <button
-          className="btn-icon"
-          title="Environment Inspector"
-          onClick={() => setModal({ kind: "envInspector", initialMode: "inherit", initialTab: "vars" })}
-        >
-          <Layers size={14} />
-        </button>
-        <button
-          className="btn-icon"
-          title="System Doctor"
-          onClick={() => setModal({ kind: "doctor" })}
-        >
-          <Activity size={14} />
-        </button>
-        <button
-          className="btn-icon"
-          title={focusMode ? "Exit Focus Mode" : "Focus Mode"}
-          onClick={toggleFocusMode}
-        >
-          {focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-        </button>
-        <button
-          className="btn-icon"
-          title="Settings (Color Profiles & Transparency)"
-          onClick={() => setModal({ kind: "settings" })}
-        >
-          <Settings size={14} />
-        </button>
+        <div className="sidebar-collapsed-header">
+          <button
+            className="btn-icon"
+            title="Expand Left Panel (Ctrl+B)"
+            onClick={toggleSidebar}
+          >
+            <PanelLeftOpen size={15} />
+          </button>
+        </div>
+        <div className="sidebar-collapsed-body">
+          <button
+            className="btn-icon"
+            title="New Default Shell Tab"
+            onClick={() => void openNewTab()}
+          >
+            <Plus size={15} />
+          </button>
+          <button
+            className="btn-icon"
+            title="Command Palette (Ctrl+Shift+P)"
+            onClick={() => setModal({ kind: "commandPalette" })}
+          >
+            <Search size={14} />
+          </button>
+          <div style={{ width: 22, height: 1, background: "var(--border)", margin: "2px 0" }} />
+          <div style={{ flex: 1 }} />
+          <button
+            className="btn-icon"
+            title="Environment Inspector"
+            onClick={() => setModal({ kind: "envInspector", initialMode: "inherit", initialTab: "vars" })}
+          >
+            <Layers size={14} />
+          </button>
+          <button
+            className="btn-icon"
+            title="System Doctor"
+            onClick={() => setModal({ kind: "doctor" })}
+          >
+            <Activity size={14} />
+          </button>
+          <button
+            className="btn-icon"
+            title={focusMode ? "Exit Focus Mode" : "Focus Mode"}
+            onClick={toggleFocusMode}
+          >
+            {focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          </button>
+          <button
+            className="btn-icon"
+            title="Settings (Color Profiles & Transparency)"
+            onClick={() => setModal({ kind: "settings" })}
+          >
+            <Settings size={14} />
+          </button>
+        </div>
       </aside>
     );
   }

@@ -80,7 +80,7 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
             <Layers size={16} />
             <span>Windows Environment Inspector & Diff</span>
           </h2>
-          <button className="btn-icon" onClick={() => setModal({ kind: "none" })} aria-label="Close">
+          <button className="btn-icon" onClick={() => setModal({ kind: "none" })} title="Close" aria-label="Close">
             <X size={16} />
           </button>
         </div>
@@ -163,7 +163,7 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
                   </label>
                 )}
 
-                <button className="btn-icon" onClick={() => void loadInspection()} disabled={loading}>
+                <button className="btn-icon" title="Refresh environment inspection" onClick={() => void loadInspection()} disabled={loading}>
                   <RefreshCw size={14} />
                 </button>
               </div>
@@ -348,7 +348,7 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
                   <option value="minimal">Against: Minimal Diagnostic</option>
                   <option value="inherit">Against: Inherit</option>
                 </select>
-                <button className="btn-icon" onClick={() => void loadDiff()} disabled={loading}>
+                <button className="btn-icon" title="Refresh environment diff" onClick={() => void loadDiff()} disabled={loading}>
                   <RefreshCw size={14} />
                 </button>
               </div>

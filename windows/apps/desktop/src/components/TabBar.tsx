@@ -1,22 +1,30 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlertTriangle,
+  ArrowDownCircle,
   ChevronDown,
   Columns,
   CopyPlus,
   Edit3,
+  LayoutGrid,
+  Loader2,
+  Maximize2,
   Minus,
   Pin,
   Plus,
+  Radio,
   Rows,
   Settings,
   Sliders,
   X,
 } from "lucide-react";
 import { shellShortBadge, type BackdropEffect } from "../bridge/types";
+import { OscProgressBar } from "../features/terminal/OscProgressBar";
+import { formatProgressBadge, mostProminentProgress } from "../features/terminal/oscProgress";
 import { getThemePreset, TERMINAL_THEME_LIST } from "../features/terminal/terminalRegistry";
-import { collectPaneIds } from "../features/workspaces/layoutTree";
-import { useAppStore } from "../stores/appStore";
+import { collectPaneIds, findPaneLeaf } from "../features/workspaces/layoutTree";
+import { folderNameFromPath, useAppStore } from "../stores/appStore";
 
 interface ContextMenuState {
   tabId: string;
@@ -29,6 +37,8 @@ export const TabBar: React.FC = () => {
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
   const profiles = useAppStore((s) => s.profiles);
   const panes = useAppStore((s) => s.panes);
+  const zoomedPaneByTabId = useAppStore((s) => s.zoomedPaneByTabId);
+  const broadcastPaneIdsByTabId = useAppStore((s) => s.broadcastPaneIdsByTabId);
   const settings = useAppStore((s) => s.settings);
 
   const selectTab = useAppStore((s) => s.selectTab);
@@ -159,13 +169,40 @@ export const TabBar: React.FC = () => {
           const paneIds = collectPaneIds(tab.layout);
           const hasUnread = paneIds.some((id) => panes[id]?.unreadActivity);
           const firstPane = panes[paneIds[0]];
+          const firstLeaf = paneIds[0] ? findPaneLeaf(tab.layout, paneIds[0]) : null;
+          const fullPath = firstPane?.cwd
+            ? firstPane.cwd.directory.kind === "windowsPath"
+              ? firstPane.cwd.directory.path
+              : `${firstPane.cwd.directory.distro}:${firstPane.cwd.directory.path}`
+            : (firstLeaf?.cwd ?? null);
+          const displayTitle = tab.customTitle
+            ? tab.title
+            : folderNameFromPath(fullPath) || tab.title;
+          const tabProgress = mostProminentProgress(paneIds.map((id) => panes[id]?.progress));
+          const isZoomed =
+            paneIds.length > 1 &&
+            Boolean(zoomedPaneByTabId[tab.tabId] && paneIds.includes(zoomedPaneByTabId[tab.tabId]));
+          const isBroadcasting =
+            paneIds.length > 1 &&
+            (broadcastPaneIdsByTabId[tab.tabId] ?? []).filter((id) => paneIds.includes(id)).length > 1;
+          const tabPorts = Array.from(
+            new Set(paneIds.flatMap((id) => panes[id]?.listeningPorts ?? [])),
+          ).sort((a, b) => a - b);
+          const tabTooltip = [
+            fullPath ?? "Double-click to rename · Right-click for theme & terminal settings",
+            tabPorts.length > 0 ? `Listening: ${tabPorts.map((p) => `:${p}`).join(", ")}` : null,
+            isBroadcasting ? "Broadcast input active" : null,
+            tabProgress ? `Progress: ${formatProgressBadge(tabProgress)}` : null,
+          ]
+            .filter(Boolean)
+            .join("\n");
 
           return (
             <div
               key={tab.tabId}
               role="tab"
               aria-selected={isActive}
-              title="Left-click to select · Double-click to rename · Right-click for theme & terminal settings"
+              title={tabTooltip}
               draggable
               onDragStart={() => setDragIndex(idx)}
               onDragOver={(e) => e.preventDefault()}
@@ -180,17 +217,34 @@ export const TabBar: React.FC = () => {
               onContextMenu={(e) => openTabContextMenu(e, tab.tabId)}
               onDoubleClick={(e) => {
                 e.stopPropagation();
-                const curTitle = tab.customTitle
-                  ? tab.title
-                  : firstPane?.dynamicTitle || tab.title;
-                startRenamingTab(tab.tabId, curTitle);
+                startRenamingTab(tab.tabId, displayTitle);
               }}
             >
               <span
                 className="tab-accent"
                 style={{ background: tab.color ?? "#38bdf8" }}
               />
-              {tab.pinned && <Pin size={11} />}
+              {tab.pinned && (
+                <span title="Pinned tab" style={{ display: "inline-flex", alignItems: "center" }}>
+                  <Pin size={11} />
+                </span>
+              )}
+              {isZoomed && (
+                <span
+                  title="Pane zoomed in this tab"
+                  style={{ display: "inline-flex", alignItems: "center", color: "var(--accent)" }}
+                >
+                  <Maximize2 size={10} />
+                </span>
+              )}
+              {isBroadcasting && (
+                <span
+                  title="Broadcast input active in this tab"
+                  style={{ display: "inline-flex", alignItems: "center", color: "var(--warning, #fbbf24)" }}
+                >
+                  <Radio size={10} />
+                </span>
+              )}
               {renamingId === tab.tabId ? (
                 <input
                   ref={renameInputRef}
@@ -225,7 +279,7 @@ export const TabBar: React.FC = () => {
                 />
               ) : (
                 <span className="tab-title">
-                  {tab.customTitle ? tab.title : firstPane?.dynamicTitle || tab.title}
+                  {displayTitle}
                   {paneIds.length > 1 ? ` (${paneIds.length})` : ""}
                 </span>
               )}
@@ -244,6 +298,7 @@ export const TabBar: React.FC = () => {
               {!tab.pinned && (
                 <button
                   className="tab-close"
+                  title="Close tab"
                   aria-label={`Close ${tab.title}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -252,6 +307,9 @@ export const TabBar: React.FC = () => {
                 >
                   <X size={12} />
                 </button>
+              )}
+              {tabProgress && (
+                <OscProgressBar progress={tabProgress} accentColor={tab.color ?? "#38bdf8"} />
               )}
             </div>
           );
@@ -274,6 +332,18 @@ export const TabBar: React.FC = () => {
             <ChevronDown size={13} />
           </button>
         </div>
+      </div>
+
+      <UpdatePill />
+
+      <div className="tabbar-tools">
+        <button
+          className="btn-icon"
+          title="Workspace Exposé (Ctrl+Shift+O)"
+          onClick={() => setModal({ kind: "expose" })}
+        >
+          <LayoutGrid size={13} />
+        </button>
       </div>
 
       {/* Portaled New Tab Dropdown */}
@@ -511,6 +581,7 @@ export const TabBar: React.FC = () => {
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <button
                     className="btn-secondary"
+                    title="Decrease font size"
                     style={{ padding: "2px 6px" }}
                     onClick={() =>
                       void updateSettings({ fontSize: Math.max(10, settings.fontSize - 1) })
@@ -523,6 +594,7 @@ export const TabBar: React.FC = () => {
                   </span>
                   <button
                     className="btn-secondary"
+                    title="Increase font size"
                     style={{ padding: "2px 6px" }}
                     onClick={() =>
                       void updateSettings({ fontSize: Math.min(28, settings.fontSize + 1) })
@@ -633,4 +705,70 @@ export const TabBar: React.FC = () => {
         )}
     </div>
   );
+};
+
+const UpdatePill: React.FC = () => {
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const installAvailableUpdate = useAppStore((s) => s.installAvailableUpdate);
+
+  if (updateStatus.kind === "available") {
+    return (
+      <button
+        className="update-pill available"
+        title={`New release ${updateStatus.release.tagName} is available. Click to download, install, and restart.`}
+        onClick={() => void installAvailableUpdate()}
+      >
+        <ArrowDownCircle size={12} />
+        <span>Update available · v{updateStatus.release.version}</span>
+      </button>
+    );
+  }
+
+  if (updateStatus.kind === "downloading") {
+    const pct =
+      updateStatus.progress != null ? Math.round(updateStatus.progress * 100) : null;
+    return (
+      <div
+        className="update-pill downloading"
+        title={`Downloading ${updateStatus.release.assetName} in the background...`}
+      >
+        <span
+          className="update-pill-fill"
+          style={{ width: `${pct ?? 35}%` }}
+        />
+        <Loader2 size={12} className="spin-icon" />
+        <span className="mono" style={{ position: "relative" }}>
+          Updating v{updateStatus.release.version} ({pct != null ? `${pct}%` : "..."})
+        </span>
+      </div>
+    );
+  }
+
+  if (updateStatus.kind === "extracting" || updateStatus.kind === "installing") {
+    return (
+      <div className="update-pill installing">
+        <Loader2 size={12} className="spin-icon" />
+        <span>
+          {updateStatus.kind === "extracting"
+            ? `Unpacking v${updateStatus.release.version}...`
+            : `Installing v${updateStatus.release.version} & restarting...`}
+        </span>
+      </div>
+    );
+  }
+
+  if (updateStatus.kind === "failed" && updateStatus.release) {
+    return (
+      <button
+        className="update-pill failed"
+        title={`Update failed: ${updateStatus.message}. Click to retry.`}
+        onClick={() => void installAvailableUpdate()}
+      >
+        <AlertTriangle size={12} />
+        <span>Update failed · Retry v{updateStatus.release.version}</span>
+      </button>
+    );
+  }
+
+  return null;
 };

@@ -359,6 +359,8 @@ pub enum LayoutNode {
         cwd: Option<String>,
         #[serde(default)]
         theme: Option<String>,
+        #[serde(default)]
+        text_color: Option<String>,
     },
     Split {
         split_id: String,
@@ -507,7 +509,7 @@ impl Default for AppSettings {
             schema_version: 1,
             theme: "midnight-slate".to_string(),
             font_family: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace".to_string(),
-            font_size: 14,
+            font_size: 11,
             line_height: 1.25,
             scrollback_lines: 10_000,
             renderer_mode: "auto".to_string(),

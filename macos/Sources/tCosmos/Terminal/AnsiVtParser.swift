@@ -7,6 +7,7 @@ public enum OscEvent: Equatable, Sendable {
     case commandStart
     case commandExecuted
     case commandFinished(Int32?)
+    case progressChanged(TerminalProgressState)
 }
 
 public final class AnsiVtParser {
@@ -22,7 +23,7 @@ public final class AnsiVtParser {
     private var state: State = .ground
     private var utf8Buffer: [UInt8] = []
     private var csiBuffer: String = ""
-    private var oscBuffer: String = ""
+    private var oscBuffer: [UInt8] = []
     private var escapeIntermediate: UInt8 = 0
 
     public var onOscEvent: ((OscEvent) -> Void)?
@@ -110,18 +111,22 @@ public final class AnsiVtParser {
 
         case .osc:
             if byte == 0x07 { // BEL terminates OSC
-                dispatchOsc(oscBuffer)
+                dispatchOsc(String(decoding: oscBuffer, as: UTF8.self), into: buffer)
                 oscBuffer.removeAll(keepingCapacity: true)
                 state = .ground
             } else if byte == 0x1B {
                 state = .oscEscape
-            } else if oscBuffer.count < 4096 {
-                oscBuffer.append(Character(UnicodeScalar(byte)))
+            } else {
+                let isImageSeq = oscBuffer.starts(with: Array("1337;".utf8))
+                let maxLen = isImageSeq ? (5 * 1024 * 1024) : 8192
+                if oscBuffer.count < maxLen {
+                    oscBuffer.append(byte)
+                }
             }
 
         case .oscEscape:
             if byte == 0x5C { // ST (ESC \)
-                dispatchOsc(oscBuffer)
+                dispatchOsc(String(decoding: oscBuffer, as: UTF8.self), into: buffer)
                 oscBuffer.removeAll(keepingCapacity: true)
                 state = .ground
             } else {
@@ -338,7 +343,7 @@ public final class AnsiVtParser {
         }
     }
 
-    private func dispatchOsc(_ raw: String) {
+    private func dispatchOsc(_ raw: String, into buffer: TerminalBuffer) {
         guard let semi = raw.firstIndex(of: ";") else { return }
         let code = String(raw[..<semi])
         let payload = String(raw[raw.index(after: semi)...])
@@ -350,27 +355,55 @@ public final class AnsiVtParser {
             if let path = parseOsc7Path(payload) {
                 onOscEvent?(.workingDirectoryChanged(path))
             }
+        case "8":
+            // OSC 8 ; params ; uri
+            if let semi = payload.firstIndex(of: ";") {
+                let uri = String(payload[payload.index(after: semi)...])
+                buffer.setHyperlink(uri: uri.isEmpty ? nil : uri)
+            } else {
+                buffer.setHyperlink(uri: nil)
+            }
+        case "9":
+            if let progress = TerminalProgressState.parseOsc94(payload) {
+                onOscEvent?(.progressChanged(progress))
+            }
         case "133":
             let parts = payload.split(separator: ";")
             guard let kind = parts.first else { return }
             switch kind {
-            case "A": onOscEvent?(.promptStart)
-            case "B": onOscEvent?(.commandStart)
-            case "C": onOscEvent?(.commandExecuted)
+            case "A":
+                buffer.markPromptStart()
+                onOscEvent?(.promptStart)
+            case "B":
+                buffer.markCommandStart()
+                onOscEvent?(.commandStart)
+            case "C":
+                buffer.markCommandExecuted()
+                onOscEvent?(.commandExecuted)
             case "D":
                 let exitCode = parts.count > 1 ? Int32(parts[1]) : nil
+                buffer.markCommandFinished(exitCode: exitCode)
                 onOscEvent?(.commandFinished(exitCode))
             default:
                 break
             }
+        case "1337":
+            buffer.placeInlineImage(osc1337Payload: payload)
         default:
             break
         }
     }
 
     private func parseOsc7Path(_ payload: String) -> String? {
-        if payload.hasPrefix("file://"), let url = URL(string: payload) {
-            return url.path
+        if payload.hasPrefix("file://") {
+            if let url = URL(string: payload) {
+                return url.path
+            }
+            let afterScheme = payload.dropFirst("file://".count)
+            if let slashIdx = afterScheme.firstIndex(of: "/") {
+                let rawPath = String(afterScheme[slashIdx...])
+                return rawPath.removingPercentEncoding ?? rawPath
+            }
         }
         if payload.hasPrefix("/") {
             return payload.removingPercentEncoding ?? payload

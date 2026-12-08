@@ -13,6 +13,7 @@ import type {
   SessionState,
   ShellKind,
   SplitDirection,
+  UpdateStatus,
   Workspace,
   WorkspacesDocument,
   WorkspaceTab,
@@ -28,14 +29,27 @@ import {
   splitPane,
   updatePaneCwd,
   updatePaneProfile,
+  updatePaneTextColor,
   updatePaneTheme,
   updateSplitRatio,
 } from "../features/workspaces/layoutTree";
+
+export function folderNameFromPath(rawPath?: string | null): string | null {
+  if (!rawPath) return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (trimmed === "/" || /^[A-Za-z]:\\?$/.test(trimmed)) return trimmed;
+  const normalized = trimmed.replace(/[\\/]+$/, "");
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : trimmed;
+}
 import { getThemePreset, terminalRegistry } from "../features/terminal/terminalRegistry";
+import type { TerminalProgressState } from "../features/terminal/oscProgress";
 
 export type ActiveModal =
   | { kind: "none" }
   | { kind: "commandPalette" }
+  | { kind: "expose" }
   | { kind: "envInspector"; initialMode?: EnvironmentBaseMode; initialTab?: "vars" | "path" | "compare"; profileId?: string }
   | { kind: "doctor" }
   | { kind: "profileEditor"; profileId?: string | null }
@@ -59,10 +73,13 @@ export interface PaneRuntime {
   unreadActivity: boolean;
   dynamicTitle: string | null;
   theme: string | null;
+  textColor?: string | null;
   commandRunning?: boolean;
   commandStartedAt?: number | null;
   lastCommandExitCode?: number | null;
   lastCommandDurationMs?: number | null;
+  progress?: TerminalProgressState | null;
+  listeningPorts?: number[];
 }
 
 interface AppStoreState {
@@ -75,11 +92,17 @@ interface AppStoreState {
   activeWorkspaceId: string;
   focusedPaneId: string | null;
   panes: Record<string, PaneRuntime>;
+  zoomedPaneByTabId: Record<string, string>;
+  broadcastPaneIdsByTabId: Record<string, string[]>;
   focusMode: boolean;
   modal: ActiveModal;
   firstRunHintDismissed: boolean;
+  appVersion: string;
+  updateStatus: UpdateStatus;
 
   bootstrap: () => Promise<void>;
+  checkForUpdates: (manual?: boolean) => Promise<void>;
+  installAvailableUpdate: () => Promise<void>;
   refreshProfiles: () => Promise<void>;
   saveProfile: (profile: Profile, setAsDefault?: boolean) => Promise<void>;
   deleteProfile: (profileId: string) => Promise<void>;
@@ -87,6 +110,7 @@ interface AppStoreState {
 
   createWorkspace: (name: string, defaultCwd?: string | null) => Promise<void>;
   switchWorkspace: (workspaceId: string) => Promise<void>;
+  focusPaneLocation: (workspaceId: string, tabId: string, paneId: string) => Promise<void>;
   deleteWorkspace: (workspaceId: string) => Promise<void>;
 
   openNewTab: (profileId?: string, cwd?: string | null, theme?: string | null) => Promise<void>;
@@ -106,6 +130,14 @@ interface AppStoreState {
   resizeSplit: (splitId: string, ratio: number) => void;
   focusPane: (paneId: string) => void;
   setPaneTheme: (paneId: string, theme: string | null) => void;
+  setPaneTextColor: (paneId: string, textColor: string | null) => void;
+  setPaneProgress: (paneId: string, progress: TerminalProgressState | null) => void;
+  addPaneListeningPorts: (paneId: string, ports: number[]) => void;
+  togglePaneZoom: (paneId?: string) => void;
+  clearPaneZoom: (tabId?: string) => void;
+  toggleTabBroadcast: () => void;
+  togglePaneBroadcast: (paneId: string) => void;
+  sendPaneInputBytes: (paneId: string, bytes: Uint8Array) => void;
 
   startPaneSession: (
     paneId: string,
@@ -132,7 +164,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   schemaVersion: 1,
   theme: "midnight-slate",
   fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
-  fontSize: 14,
+  fontSize: 11,
   lineHeight: 1.25,
   scrollbackLines: 10000,
   rendererMode: "auto",
@@ -146,6 +178,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   terminalOpacity: 0.92,
   translucentChrome: true,
   backdropEffect: "none",
+  ambientEffect: "none",
+  ambientEffectIntensity: 0.55,
   shellIntegrationEnabled: true,
 };
 
@@ -157,7 +191,23 @@ function makeWorkspaceId(): string {
   return `ws-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export const useAppStore = create<AppStoreState>((set, get) => ({
+export const useAppStore = create<AppStoreState>((set, get) => {
+  terminalRegistry.setProgressHandler((paneId, progress) => {
+    get().setPaneProgress(paneId, progress);
+  });
+  terminalRegistry.setCwdResolver((paneId) => {
+    const cwd = get().panes[paneId]?.cwd;
+    if (!cwd) return null;
+    return cwd.directory.kind === "windowsPath" ? cwd.directory.path : cwd.directory.path;
+  });
+  terminalRegistry.setInputHandler((paneId, bytes) => {
+    get().sendPaneInputBytes(paneId, bytes);
+  });
+  terminalRegistry.setPortsHandler((paneId, ports) => {
+    get().addPaneListeningPorts(paneId, ports);
+  });
+
+  return {
   initialized: false,
   capabilities: null,
   profiles: [],
@@ -167,9 +217,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   activeWorkspaceId: "",
   focusedPaneId: null,
   panes: {},
+  zoomedPaneByTabId: {},
+  broadcastPaneIdsByTabId: {},
   focusMode: false,
   modal: { kind: "none" },
   firstRunHintDismissed: false,
+  appVersion: "0.1.1",
+  updateStatus: { kind: "idle" },
 
   async bootstrap() {
     if (get().initialized) return;
@@ -243,6 +297,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               unreadActivity: false,
               dynamicTitle: null,
               theme: leaf.theme ?? null,
+              textColor: leaf.textColor ?? null,
             };
           }
         }
@@ -339,6 +394,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await get().persistWorkspaces();
   },
 
+  async focusPaneLocation(workspaceId, tabId, paneId) {
+    const targetWs = get().workspaces.find((w) => w.id === workspaceId);
+    const targetTab = targetWs?.tabs.find((t) => t.tabId === tabId);
+    if (!targetWs || !targetTab) return;
+
+    if (get().activeWorkspaceId !== workspaceId) {
+      set({ activeWorkspaceId: workspaceId });
+    }
+    get().selectTab(tabId);
+    const paneIds = collectPaneIds(targetTab.layout);
+    const resolvedPane = paneIds.includes(paneId) ? paneId : paneIds[0] ?? null;
+    if (resolvedPane) {
+      get().focusPane(resolvedPane);
+    }
+    set({ modal: { kind: "none" } });
+    await get().persistWorkspaces();
+  },
+
   async switchWorkspace(workspaceId) {
     const target = get().workspaces.find((w) => w.id === workspaceId);
     if (!target) return;
@@ -350,6 +423,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const paneIds = collectPaneIds(tab.layout);
       set({ focusedPaneId: paneIds[0] ?? null });
     }
+    await get().persistWorkspaces();
+  },
+
+  async focusPaneLocation(workspaceId, tabId, paneId) {
+    const targetWs = get().workspaces.find((w) => w.id === workspaceId);
+    const targetTab = targetWs?.tabs.find((t) => t.tabId === tabId);
+    if (!targetWs || !targetTab) return;
+
+    if (get().activeWorkspaceId !== workspaceId) {
+      set({ activeWorkspaceId: workspaceId });
+    }
+    get().selectTab(tabId);
+    const paneIds = collectPaneIds(targetTab.layout);
+    const resolvedPane = paneIds.includes(paneId) ? paneId : paneIds[0] ?? null;
+    if (resolvedPane) {
+      get().focusPane(resolvedPane);
+    }
+    set({ modal: { kind: "none" } });
     await get().persistWorkspaces();
   },
 
@@ -372,6 +463,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const nextActive =
       state.activeWorkspaceId === workspaceId ? remaining[0].id : state.activeWorkspaceId;
     set({ workspaces: remaining, activeWorkspaceId: nextActive });
+    await get().persistWorkspaces();
+  },
+
+  async focusPaneLocation(workspaceId, tabId, paneId) {
+    const targetWs = get().workspaces.find((w) => w.id === workspaceId);
+    const targetTab = targetWs?.tabs.find((t) => t.tabId === tabId);
+    if (!targetWs || !targetTab) return;
+
+    if (get().activeWorkspaceId !== workspaceId) {
+      set({ activeWorkspaceId: workspaceId });
+    }
+    get().selectTab(tabId);
+    const paneIds = collectPaneIds(targetTab.layout);
+    const resolvedPane = paneIds.includes(paneId) ? paneId : paneIds[0] ?? null;
+    if (resolvedPane) {
+      get().focusPane(resolvedPane);
+    }
+    set({ modal: { kind: "none" } });
     await get().persistWorkspaces();
   },
 
@@ -408,7 +517,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const tabId = makeTabId();
     const newTab: WorkspaceTab = {
       tabId,
-      title: profile?.name ?? "Terminal",
+      title: folderNameFromPath(inheritedCwd) ?? profile?.name ?? "Terminal",
       color: themeSwatch ?? profile?.appearance.accentColor ?? null,
       pinned: false,
       layout: createTerminalLeaf(profileId, inheritedCwd, paneId, effectiveTheme),
@@ -446,6 +555,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           unreadActivity: false,
           dynamicTitle: null,
           theme: effectiveTheme,
+          textColor: null,
         },
       },
     }));
@@ -506,6 +616,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         unreadActivity: false,
         dynamicTitle: null,
         theme,
+        textColor: item.textColor ?? sourceRt?.textColor ?? null,
       };
     }
 
@@ -590,6 +701,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       for (const pid of paneIds) {
         delete nextPanes[pid];
       }
+      const nextZoomed = { ...s.zoomedPaneByTabId };
+      delete nextZoomed[tabId];
+      const nextBroadcast = { ...s.broadcastPaneIdsByTabId };
+      delete nextBroadcast[tabId];
       return {
         workspaces: s.workspaces.map((w) =>
           w.id === ws.id
@@ -603,6 +718,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         ),
         focusedPaneId: nextFocusedPane,
         panes: nextPanes,
+        zoomedPaneByTabId: nextZoomed,
+        broadcastPaneIdsByTabId: nextBroadcast,
       };
     });
 
@@ -735,40 +852,46 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     );
     if (!newPaneId) return;
 
-    set((s) => ({
-      workspaces: s.workspaces.map((w) =>
-        w.id === ws.id
-          ? {
-              ...w,
-              tabs: w.tabs.map((t) => (t.tabId === activeTab.tabId ? { ...t, layout: tree } : t)),
-              updatedAt: new Date().toISOString(),
-            }
-          : w,
-      ),
-      focusedPaneId: newPaneId,
-      panes: {
-        ...s.panes,
-        [newPaneId]: {
-          paneId: newPaneId,
-          sessionId: null,
-          profileId,
-          profileName: profile?.name ?? profileId,
-          shell: profile?.shell ?? "custom",
-          executable: profile?.discoveredPath ?? "",
-          pid: null,
-          state: "created",
-          envMode: profile?.environment.base ?? "inherit",
-          cwd: null,
-          jobCleanup: "notApplicable",
-          exitCode: null,
-          warnings: [],
-          failureReport: null,
-          unreadActivity: false,
-          dynamicTitle: null,
-          theme: effectiveTheme,
+    set((s) => {
+      const nextZoomed = { ...s.zoomedPaneByTabId };
+      delete nextZoomed[activeTab.tabId];
+      return {
+        workspaces: s.workspaces.map((w) =>
+          w.id === ws.id
+            ? {
+                ...w,
+                tabs: w.tabs.map((t) => (t.tabId === activeTab.tabId ? { ...t, layout: tree } : t)),
+                updatedAt: new Date().toISOString(),
+              }
+            : w,
+        ),
+        focusedPaneId: newPaneId,
+        zoomedPaneByTabId: nextZoomed,
+        panes: {
+          ...s.panes,
+          [newPaneId]: {
+            paneId: newPaneId,
+            sessionId: null,
+            profileId,
+            profileName: profile?.name ?? profileId,
+            shell: profile?.shell ?? "custom",
+            executable: profile?.discoveredPath ?? "",
+            pid: null,
+            state: "created",
+            envMode: profile?.environment.base ?? "inherit",
+            cwd: null,
+            jobCleanup: "notApplicable",
+            exitCode: null,
+            warnings: [],
+            failureReport: null,
+            unreadActivity: false,
+            dynamicTitle: null,
+            theme: effectiveTheme,
+            textColor: existingPane?.textColor ?? null,
+          },
         },
-      },
-    }));
+      };
+    });
 
     void get().persistWorkspaces();
   },
@@ -796,6 +919,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => {
       const nextPanes = { ...s.panes };
       delete nextPanes[paneId];
+      const nextZoomed = { ...s.zoomedPaneByTabId };
+      if (remainingPanes.length <= 1 || nextZoomed[ownerTab.tabId] === paneId) {
+        delete nextZoomed[ownerTab.tabId];
+      }
+      const nextBroadcast = { ...s.broadcastPaneIdsByTabId };
+      if (nextBroadcast[ownerTab.tabId]) {
+        const filtered = nextBroadcast[ownerTab.tabId].filter((id) => id !== paneId);
+        if (filtered.length <= 1) {
+          delete nextBroadcast[ownerTab.tabId];
+        } else {
+          nextBroadcast[ownerTab.tabId] = filtered;
+        }
+      }
       return {
         workspaces: s.workspaces.map((w) =>
           w.id === ws.id
@@ -811,6 +947,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         focusedPaneId:
           s.focusedPaneId === paneId ? remainingPanes[0] ?? null : s.focusedPaneId,
         panes: nextPanes,
+        zoomedPaneByTabId: nextZoomed,
+        broadcastPaneIdsByTabId: nextBroadcast,
       };
     });
 
@@ -844,6 +982,183 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     terminalRegistry.focus(paneId);
   },
 
+  setPaneProgress(paneId, progress) {
+    set((s) => {
+      const cur = s.panes[paneId];
+      if (!cur) return {};
+      const next = progress && progress.kind !== "hidden" ? progress : null;
+      if (
+        cur.progress?.kind === next?.kind &&
+        cur.progress?.percent === next?.percent
+      ) {
+        return {};
+      }
+      return {
+        panes: {
+          ...s.panes,
+          [paneId]: { ...cur, progress: next },
+        },
+      };
+    });
+  },
+
+  togglePaneZoom(paneIdArg) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const activeTab = ws?.tabs.find((t) => t.tabId === ws.activeTabId);
+    if (!activeTab) return;
+    const paneIds = collectPaneIds(activeTab.layout);
+    if (paneIds.length <= 1) {
+      if (state.zoomedPaneByTabId[activeTab.tabId]) {
+        set((s) => {
+          const next = { ...s.zoomedPaneByTabId };
+          delete next[activeTab.tabId];
+          return { zoomedPaneByTabId: next };
+        });
+      }
+      return;
+    }
+    const targetId = paneIdArg ?? state.focusedPaneId ?? paneIds[0];
+    if (!targetId || !paneIds.includes(targetId)) return;
+
+    const currentlyZoomed = state.zoomedPaneByTabId[activeTab.tabId] === targetId;
+    set((s) => {
+      const next = { ...s.zoomedPaneByTabId };
+      if (currentlyZoomed) {
+        delete next[activeTab.tabId];
+      } else {
+        next[activeTab.tabId] = targetId;
+      }
+      return {
+        zoomedPaneByTabId: next,
+        focusedPaneId: targetId,
+      };
+    });
+    setTimeout(() => {
+      terminalRegistry.fit(targetId);
+      terminalRegistry.focus(targetId);
+    }, 20);
+  },
+
+  clearPaneZoom(tabIdArg) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const tabId = tabIdArg ?? ws?.activeTabId;
+    if (!tabId || !state.zoomedPaneByTabId[tabId]) return;
+    set((s) => {
+      const next = { ...s.zoomedPaneByTabId };
+      delete next[tabId];
+      return { zoomedPaneByTabId: next };
+    });
+  },
+
+  addPaneListeningPorts(paneId, ports) {
+    if (ports.length === 0) return;
+    set((s) => {
+      const cur = s.panes[paneId];
+      if (!cur) return {};
+      const merged = Array.from(new Set([...(cur.listeningPorts ?? []), ...ports])).sort(
+        (a, b) => a - b,
+      );
+      const prev = cur.listeningPorts ?? [];
+      if (merged.length === prev.length && merged.every((p, idx) => p === prev[idx])) {
+        return {};
+      }
+      return {
+        panes: {
+          ...s.panes,
+          [paneId]: { ...cur, listeningPorts: merged },
+        },
+      };
+    });
+  },
+
+  toggleTabBroadcast() {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const activeTab = ws?.tabs.find((t) => t.tabId === ws.activeTabId);
+    if (!activeTab) return;
+    const paneIds = collectPaneIds(activeTab.layout);
+    if (paneIds.length <= 1) {
+      if (state.broadcastPaneIdsByTabId[activeTab.tabId]) {
+        set((s) => {
+          const next = { ...s.broadcastPaneIdsByTabId };
+          delete next[activeTab.tabId];
+          return { broadcastPaneIdsByTabId: next };
+        });
+      }
+      return;
+    }
+
+    const current = (state.broadcastPaneIdsByTabId[activeTab.tabId] ?? []).filter((id) =>
+      paneIds.includes(id),
+    );
+    set((s) => {
+      const next = { ...s.broadcastPaneIdsByTabId };
+      if (current.length > 1) {
+        delete next[activeTab.tabId];
+      } else {
+        next[activeTab.tabId] = paneIds;
+      }
+      return { broadcastPaneIdsByTabId: next };
+    });
+  },
+
+  togglePaneBroadcast(paneId) {
+    const state = get();
+    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    const activeTab = ws?.tabs.find((t) => t.tabId === ws.activeTabId);
+    if (!activeTab) return;
+    const paneIds = collectPaneIds(activeTab.layout);
+    if (paneIds.length <= 1 || !paneIds.includes(paneId)) return;
+
+    const current = (state.broadcastPaneIdsByTabId[activeTab.tabId] ?? []).filter((id) =>
+      paneIds.includes(id),
+    );
+    set((s) => {
+      const next = { ...s.broadcastPaneIdsByTabId };
+      if (current.length <= 1) {
+        next[activeTab.tabId] = paneIds;
+      } else if (current.includes(paneId)) {
+        const remaining = current.filter((id) => id !== paneId);
+        if (remaining.length <= 1) {
+          delete next[activeTab.tabId];
+        } else {
+          next[activeTab.tabId] = remaining;
+        }
+      } else {
+        next[activeTab.tabId] = [...current, paneId];
+      }
+      return { broadcastPaneIdsByTabId: next };
+    });
+  },
+
+  sendPaneInputBytes(paneId, bytes) {
+    if (bytes.length === 0) return;
+    const state = get();
+    let targets = [paneId];
+    for (const ws of state.workspaces) {
+      for (const tab of ws.tabs) {
+        const ids = collectPaneIds(tab.layout);
+        if (ids.includes(paneId)) {
+          const synced = (state.broadcastPaneIdsByTabId[tab.tabId] ?? []).filter((id) =>
+            ids.includes(id),
+          );
+          if (ids.length > 1 && synced.length > 1 && synced.includes(paneId)) {
+            targets = synced;
+          }
+          break;
+        }
+      }
+    }
+    for (const targetId of targets) {
+      const sid = state.panes[targetId]?.sessionId;
+      if (sid) {
+        void ipc.sessionsInput(sid, bytes);
+      }
+    }
+  },
+
   setPaneTheme(paneId, theme) {
     const settings = get().settings;
     terminalRegistry.applyPaneTheme(paneId, theme, settings);
@@ -864,6 +1179,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   layout: updatePaneTheme(t.layout, paneId, theme),
                 };
               }),
+            }
+          : w,
+      ),
+    }));
+    void get().persistWorkspaces();
+  },
+
+  setPaneTextColor(paneId, textColor) {
+    const settings = get().settings;
+    terminalRegistry.applyPaneTextColor(paneId, textColor, settings);
+    set((s) => ({
+      panes: s.panes[paneId]
+        ? { ...s.panes, [paneId]: { ...s.panes[paneId], textColor } }
+        : s.panes,
+      workspaces: s.workspaces.map((w) =>
+        w.id === s.activeWorkspaceId
+          ? {
+              ...w,
+              tabs: w.tabs.map((t) => ({
+                ...t,
+                layout: updatePaneTextColor(t.layout, paneId, textColor),
+              })),
             }
           : w,
       ),
@@ -1072,10 +1409,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           nextPanes[paneId] = { ...pane, cwd: liveCwd };
           nextWorkspaces = nextWorkspaces.map((w) => ({
             ...w,
-            tabs: w.tabs.map((t) => ({
-              ...t,
-              layout: updatePaneCwd(t.layout, paneId, newPath),
-            })),
+            tabs: w.tabs.map((t) => {
+              const firstPaneId = collectPaneIds(t.layout)[0];
+              const folder = !t.customTitle && firstPaneId === paneId ? folderNameFromPath(newPath) : null;
+              return {
+                ...t,
+                title: folder ?? t.title,
+                layout: updatePaneCwd(t.layout, paneId, newPath),
+              };
+            }),
           }));
         }
       }
@@ -1089,7 +1431,87 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await get().persistWorkspaces();
     }
   },
-}));
+
+  async checkForUpdates(manual = false) {
+    const current = get().updateStatus;
+    if (
+      current.kind === "checking" ||
+      current.kind === "downloading" ||
+      current.kind === "extracting" ||
+      current.kind === "installing"
+    ) {
+      return;
+    }
+
+    if (manual) {
+      set({ updateStatus: { kind: "checking" } });
+    }
+
+    try {
+      const res = await ipc.updaterCheck(manual);
+      const latestStatus = get().updateStatus;
+      if (
+        latestStatus.kind === "downloading" ||
+        latestStatus.kind === "extracting" ||
+        latestStatus.kind === "installing"
+      ) {
+        return;
+      }
+
+      if (res.availableRelease) {
+        set({
+          appVersion: res.currentVersion,
+          updateStatus: { kind: "available", release: res.availableRelease },
+        });
+      } else if (manual || latestStatus.kind !== "available") {
+        set({
+          appVersion: res.currentVersion,
+          updateStatus: { kind: "upToDate", checkedAt: Date.now() },
+        });
+      }
+    } catch (err) {
+      if (manual) {
+        set({
+          updateStatus: {
+            kind: "failed",
+            message: err instanceof Error ? err.message : String(err),
+            release: null,
+          },
+        });
+      }
+    }
+  },
+
+  async installAvailableUpdate() {
+    const status = get().updateStatus;
+    const release =
+      status.kind === "available" || status.kind === "failed" ? status.release : null;
+    if (!release) return;
+
+    set({ updateStatus: { kind: "downloading", release, progress: 0 } });
+    try {
+      await get().syncLiveCwdsAndPersist();
+      await ipc.updaterInstallAndRestart(release, (ev) => {
+        if (ev.stage === "downloading") {
+          set({ updateStatus: { kind: "downloading", release, progress: ev.progress } });
+        } else if (ev.stage === "extracting") {
+          set({ updateStatus: { kind: "extracting", release } });
+        } else if (ev.stage === "installing") {
+          set({ updateStatus: { kind: "installing", release } });
+        }
+      });
+    } catch (err) {
+      set({
+        updateStatus: {
+          kind: "failed",
+          message: err instanceof Error ? err.message : String(err),
+          release,
+        },
+      });
+    }
+  },
+};
+});
 
 function handleSessionEvent(
   paneId: string,
@@ -1142,7 +1564,7 @@ function handleSessionEvent(
         return {
           panes: {
             ...s.panes,
-            [paneId]: { ...cur, state: "exited", exitCode: code },
+            [paneId]: { ...cur, state: "exited", exitCode: code, progress: null, listeningPorts: [] },
           },
         };
       });
@@ -1169,10 +1591,18 @@ function handleSessionEvent(
             workspaces: persistedPath
               ? s.workspaces.map((w) => ({
                   ...w,
-                  tabs: w.tabs.map((t) => ({
-                    ...t,
-                    layout: updatePaneCwd(t.layout, paneId, persistedPath),
-                  })),
+                  tabs: w.tabs.map((t) => {
+                    const firstPaneId = collectPaneIds(t.layout)[0];
+                    const folder =
+                      !t.customTitle && firstPaneId === paneId
+                        ? folderNameFromPath(persistedPath)
+                        : null;
+                    return {
+                      ...t,
+                      title: folder ?? t.title,
+                      layout: updatePaneCwd(t.layout, paneId, persistedPath),
+                    };
+                  }),
                 }))
               : s.workspaces,
           };
@@ -1225,6 +1655,8 @@ function handleSessionEvent(
                 commandStartedAt: null,
                 lastCommandExitCode: exitCode,
                 lastCommandDurationMs: durationMs,
+                progress: null,
+                listeningPorts: [],
               },
             },
           };
@@ -1232,7 +1664,7 @@ function handleSessionEvent(
       } else if (ev.metadata.kind === "promptStart") {
         set((s) => {
           const cur = s.panes[paneId];
-          if (!cur || !cur.commandRunning) return {};
+          if (!cur || (!cur.commandRunning && !cur.progress && !(cur.listeningPorts?.length))) return {};
           return {
             panes: {
               ...s.panes,
@@ -1240,6 +1672,8 @@ function handleSessionEvent(
                 ...cur,
                 commandRunning: false,
                 commandStartedAt: null,
+                progress: null,
+                listeningPorts: [],
               },
             },
           };

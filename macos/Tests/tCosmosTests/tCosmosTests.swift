@@ -76,4 +76,316 @@ final class tCosmosTests: XCTestCase {
         XCTAssertEqual(LaunchPlannerService.noProfileArguments(for: .zsh), ["--no-rcs", "-i"])
         XCTAssertEqual(LaunchPlannerService.noProfileArguments(for: .bash), ["--noprofile", "--norc", "-i"])
     }
+
+    func testSemVerParsingAndComparison() {
+        XCTAssertEqual(SemVer(parsing: "macos-v0.1.0"), SemVer(major: 0, minor: 1, patch: 0))
+        XCTAssertEqual(SemVer(parsing: "windows-v1.2.3"), SemVer(major: 1, minor: 2, patch: 3))
+        XCTAssertEqual(SemVer(parsing: "v0.10.2"), SemVer(major: 0, minor: 10, patch: 2))
+        XCTAssertLessThan(SemVer(parsing: "0.1.9")!, SemVer(parsing: "0.1.10")!)
+        XCTAssertLessThan(SemVer(parsing: "0.1.10")!, SemVer(parsing: "0.2.0")!)
+        XCTAssertNil(SemVer(parsing: "not-a-version"))
+    }
+
+    func testSelectLatestMacReleaseFiltersPlatformAndDrafts() {
+        let releases: [GitHubRelease] = [
+            GitHubRelease(
+                tagName: "windows-v9.9.9",
+                name: "Windows 9.9.9",
+                body: nil,
+                draft: false,
+                prerelease: false,
+                htmlUrl: "https://example.com/win",
+                publishedAt: nil,
+                assets: [GitHubReleaseAsset(name: "tCosmos-windows-v9.9.9-x64.zip", browserDownloadUrl: "https://example.com/win.zip", size: 100)]
+            ),
+            GitHubRelease(
+                tagName: "macos-v0.3.0",
+                name: "Draft",
+                body: nil,
+                draft: true,
+                prerelease: false,
+                htmlUrl: "https://example.com/draft",
+                publishedAt: nil,
+                assets: [GitHubReleaseAsset(name: "tCosmos-macos-v0.3.0-arm64.zip", browserDownloadUrl: "https://example.com/draft.zip", size: 100)]
+            ),
+            GitHubRelease(
+                tagName: "macos-v0.2.0",
+                name: "macOS 0.2.0",
+                body: "New features",
+                draft: false,
+                prerelease: false,
+                htmlUrl: "https://example.com/0.2.0",
+                publishedAt: nil,
+                assets: []
+            ),
+            GitHubRelease(
+                tagName: "macos-v0.1.2",
+                name: "macOS 0.1.2",
+                body: "Bug fixes",
+                draft: false,
+                prerelease: false,
+                htmlUrl: "https://example.com/0.1.2",
+                publishedAt: nil,
+                assets: [GitHubReleaseAsset(name: "tCosmos-macos-v0.1.2-arm64.zip", browserDownloadUrl: "https://example.com/0.1.2.zip", size: 5242880)]
+            ),
+        ]
+
+        let selected = UpdateService.selectLatestUpdate(from: releases, currentVersion: "0.1.0")
+        XCTAssertEqual(selected?.tagName, "macos-v0.1.2")
+        XCTAssertEqual(selected?.version, "0.1.2")
+        XCTAssertEqual(selected?.assetName, "tCosmos-macos-v0.1.2-arm64.zip")
+
+        XCTAssertNil(UpdateService.selectLatestUpdate(from: releases, currentVersion: "0.1.2"))
+    }
+
+    func testAnsiParserOsc94ProgressAndPriority() {
+        let buffer = TerminalBuffer(cols: 40, rows: 10)
+        let parser = AnsiVtParser()
+        var events: [TerminalProgressState] = []
+        parser.onOscEvent = { evt in
+            if case .progressChanged(let state) = evt {
+                events.append(state)
+            }
+        }
+
+        let seq = [
+            "\u{1B}]9;4;1;45\u{07}",
+            "\u{1B}]9;4;1;150\u{1B}\\",
+            "\u{1B}]9;4;2\u{07}",
+            "\u{1B}]9;4;3\u{07}",
+            "\u{1B}]9;4;4;70\u{07}",
+            "\u{1B}]9;4;0\u{07}",
+            "\u{1B}]9;9;C:\\Users\\alex\u{07}",
+        ].joined()
+
+        parser.feed(Data(seq.utf8), into: buffer)
+
+        XCTAssertEqual(events, [
+            TerminalProgressState(kind: .normal, percent: 45),
+            TerminalProgressState(kind: .normal, percent: 100),
+            TerminalProgressState(kind: .error, percent: 100),
+            TerminalProgressState(kind: .indeterminate, percent: nil),
+            TerminalProgressState(kind: .paused, percent: 70),
+            TerminalProgressState(kind: .hidden, percent: nil),
+        ])
+
+        let aggregated = TerminalProgressState.mostProminent(in: [
+            TerminalProgressState(kind: .hidden, percent: nil),
+            TerminalProgressState(kind: .indeterminate, percent: nil),
+            TerminalProgressState(kind: .normal, percent: 80),
+            TerminalProgressState(kind: .paused, percent: 30),
+            TerminalProgressState(kind: .error, percent: 55),
+        ])
+        XCTAssertEqual(aggregated, TerminalProgressState(kind: .error, percent: 55))
+    }
+
+    @MainActor
+    func testAppStatePaneZoomToggleAndGuards() {
+        let state = AppState()
+        let p1 = TerminalPaneConfig(paneId: "p1", profileId: "local.zsh")
+        let p2 = TerminalPaneConfig(paneId: "p2", profileId: "local.zsh")
+        let tabSingle = WorkspaceTab(tabId: "t-single", title: "Single", layout: .terminal(p1))
+        let tabSplit = WorkspaceTab(
+            tabId: "t-split",
+            title: "Split",
+            layout: .terminal(p1).splitting(paneId: "p1", direction: .horizontal, newPane: p2)
+        )
+        let ws = Workspace(id: "ws-1", name: "Main", tabs: [tabSingle, tabSplit], activeTabId: "t-single")
+        state.workspaces = [ws]
+        state.activeWorkspaceId = ws.id
+        state.focusedPaneId = "p1"
+
+        // Single-pane tab cannot zoom
+        state.togglePaneZoom("p1")
+        XCTAssertNil(state.activeZoomedPaneId)
+
+        // Split tab toggles zoom on and off
+        state.workspaces[0].activeTabId = "t-split"
+        state.focusedPaneId = "p2"
+        state.togglePaneZoom()
+        XCTAssertEqual(state.activeZoomedPaneId, "p2")
+        XCTAssertTrue(state.isPaneZoomed("p2"))
+        XCTAssertFalse(state.isPaneZoomed("p1"))
+
+        state.togglePaneZoom("p2")
+        XCTAssertNil(state.activeZoomedPaneId)
+    }
+
+    func testTerminalBufferCommandBlocksAndPromptNavigation() {
+        let buffer = TerminalBuffer(cols: 40, rows: 6, maxScrollback: 100)
+        let parser = AnsiVtParser()
+
+        let stream = [
+            "\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}echo hi\r\n\u{1B}]133;C\u{07}hi\r\n\u{1B}]133;D;0\u{07}",
+            "\u{1B}]133;A\u{07}$ \u{1B}]133;B\u{07}false\r\n\u{1B}]133;C\u{07}err line\r\n\u{1B}]133;D;1\u{07}",
+        ].joined()
+
+        parser.feed(Data(stream.utf8), into: buffer)
+
+        XCTAssertEqual(buffer.commandBlocks.count, 2)
+        XCTAssertEqual(buffer.commandBlocks[0].commandText, "echo hi")
+        XCTAssertEqual(buffer.commandBlocks[0].exitCode, 0)
+        XCTAssertEqual(buffer.commandBlockOutputText(buffer.commandBlocks[0]), "hi")
+
+        XCTAssertEqual(buffer.commandBlocks[1].commandText, "false")
+        XCTAssertEqual(buffer.commandBlocks[1].exitCode, 1)
+        XCTAssertEqual(buffer.commandBlockOutputText(buffer.commandBlocks[1]), "err line")
+
+        let secondPrompt = buffer.commandBlocks[1].promptRow
+        XCTAssertEqual(buffer.previousPromptRow(before: secondPrompt), buffer.commandBlocks[0].promptRow)
+        XCTAssertEqual(buffer.nextPromptRow(after: buffer.commandBlocks[0].promptRow), secondPrompt)
+    }
+
+    func testOsc8HyperlinksPatternLinksAndColorSwatches() {
+        let buffer = TerminalBuffer(cols: 60, rows: 5)
+        let parser = AnsiVtParser()
+        let osc8Seq = "\u{1B}]8;;https://github.com/stoicul/tcosmos\u{07}repo\u{1B}]8;;\u{07} src/App.tsx:42:10 #38BDF8"
+        parser.feed(Data(osc8Seq.utf8), into: buffer)
+
+        let ranges = buffer.hyperlinkRanges(atAbsoluteRow: 0)
+        XCTAssertEqual(ranges.count, 1)
+        XCTAssertEqual(ranges[0].range, 0..<4)
+        XCTAssertEqual(ranges[0].uri, "https://github.com/stoicul/tcosmos")
+
+        let lineStr = String(buffer.line(atAbsoluteRow: 0).map(\.char))
+        let links = TerminalPatternDetector.detectLinks(in: lineStr, row: 0, osc8Ranges: ranges)
+        XCTAssertEqual(links.count, 2)
+        XCTAssertEqual(links[0].target, "https://github.com/stoicul/tcosmos")
+        XCTAssertEqual(links[1].target, "src/App.tsx")
+        XCTAssertEqual(links[1].kind, .filePath(line: 42, col: 10))
+
+        let colors = TerminalPatternDetector.detectColors(in: "accent #38BDF8 green rgb(74, 222, 128) sha deadbeef0123")
+        XCTAssertEqual(colors.count, 2)
+        XCTAssertEqual(colors[0].red, 0x38)
+        XCTAssertEqual(colors[0].green, 0xBD)
+        XCTAssertEqual(colors[0].blue, 0xF8)
+        XCTAssertEqual(colors[1].red, 74)
+        XCTAssertEqual(colors[1].green, 222)
+        XCTAssertEqual(colors[1].blue, 128)
+
+        let resolved = TerminalPatternDetector.resolveFilePath("src/App.tsx", cwd: "/Users/alex/dev")
+        XCTAssertEqual(resolved, "/Users/alex/dev/src/App.tsx")
+    }
+
+    func testGitPorcelainV2Parser() {
+        let sample = """
+        # branch.oid abc1234567890
+        # branch.head main
+        # branch.upstream origin/main
+        # branch.ab +2 -1
+        1 .M N... 100644 100644 100644 aaa bbb src/App.tsx
+        ? untracked.txt
+        """
+        let status = GitContextService.parsePorcelainV2(sample)
+        XCTAssertEqual(status?.branch, "main")
+        XCTAssertEqual(status?.dirtyCount, 2)
+        XCTAssertEqual(status?.ahead, 2)
+        XCTAssertEqual(status?.behind, 1)
+        XCTAssertEqual(status?.isDetached, false)
+        XCTAssertEqual(status?.badgeText, "main • 2✎ ↑2 ↓1")
+    }
+
+    @MainActor
+    func testAppStateBroadcastToggleAndCleanup() {
+        let state = AppState()
+        let p1 = TerminalPaneConfig(paneId: "p1", profileId: "local.zsh")
+        let p2 = TerminalPaneConfig(paneId: "p2", profileId: "local.zsh")
+        let p3 = TerminalPaneConfig(paneId: "p3", profileId: "local.zsh")
+        let layout = LayoutNode.terminal(p1)
+            .splitting(paneId: "p1", direction: .horizontal, newPane: p2)
+            .splitting(paneId: "p2", direction: .vertical, newPane: p3)
+        let tab = WorkspaceTab(tabId: "t1", title: "Split", layout: layout)
+        let ws = Workspace(id: "ws-1", name: "Main", tabs: [tab], activeTabId: "t1")
+        state.workspaces = [ws]
+        state.activeWorkspaceId = ws.id
+
+        state.toggleTabBroadcast()
+        XCTAssertEqual(state.activeBroadcastPaneIds, Set(["p1", "p2", "p3"]))
+        XCTAssertTrue(state.isPaneBroadcasting("p2"))
+
+        // Remove p3 from broadcast -> p1 & p2 remain synced
+        state.togglePaneBroadcast("p3")
+        XCTAssertEqual(state.activeBroadcastPaneIds, Set(["p1", "p2"]))
+        XCTAssertFalse(state.isPaneBroadcasting("p3"))
+
+        // Remove p2 -> <=1 pane remains, so broadcast turns off automatically
+        state.togglePaneBroadcast("p2")
+        XCTAssertTrue(state.activeBroadcastPaneIds.isEmpty)
+    }
+
+    func testOsc1337InlineImageParsingAndPlacement() {
+        let buffer = TerminalBuffer(cols: 40, rows: 15)
+        let parser = AnsiVtParser()
+        // 1x1 PNG base64
+        let tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        let seq = "\u{1B}]1337;File=inline=1;width=4;height=2:\(tinyPng)\u{07}"
+        parser.feed(Data(seq.utf8), into: buffer)
+
+        XCTAssertEqual(buffer.inlineImages.count, 1)
+        XCTAssertEqual(buffer.inlineImages[0].anchorRow, 0)
+        XCTAssertEqual(buffer.inlineImages[0].colSpan, 4)
+        XCTAssertEqual(buffer.inlineImages[0].rowSpan, 2)
+        XCTAssertEqual(buffer.inlineImages[0].pixelWidth, 1)
+        XCTAssertEqual(buffer.inlineImages[0].pixelHeight, 1)
+        XCTAssertEqual(buffer.cursorY, 2)
+    }
+
+    @MainActor
+    func testTailPreviewLinesAndFocusPaneLocation() {
+        let buffer = TerminalBuffer(cols: 40, rows: 10)
+        let parser = AnsiVtParser()
+        parser.feed(Data("line1\r\n\r\nline2\r\nline3\r\n".utf8), into: buffer)
+        XCTAssertEqual(buffer.tailPreviewLines(maxLines: 2), ["line2", "line3"])
+
+        let state = AppState()
+        let p1 = TerminalPaneConfig(paneId: "p1", profileId: "local.zsh")
+        let p2 = TerminalPaneConfig(paneId: "p2", profileId: "local.zsh")
+        let ws1 = Workspace(id: "ws-1", name: "One", tabs: [WorkspaceTab(tabId: "t1", title: "T1", layout: .terminal(p1))], activeTabId: "t1")
+        let ws2 = Workspace(id: "ws-2", name: "Two", tabs: [WorkspaceTab(tabId: "t2", title: "T2", layout: .terminal(p2))], activeTabId: "t2")
+        state.workspaces = [ws1, ws2]
+        state.activeWorkspaceId = "ws-1"
+        state.focusedPaneId = "p1"
+
+        state.focusPaneLocation(workspaceId: "ws-2", tabId: "t2", paneId: "p2")
+        XCTAssertEqual(state.activeWorkspaceId, "ws-2")
+        XCTAssertEqual(state.focusedPaneId, "p2")
+    }
+
+    func testAmbientEffectSettingsBackwardCompat() throws {
+        let legacyJson = #"{"schemaVersion":1,"themeId":"cosmos-dark"}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(decoded.ambientEffect, .none)
+        XCTAssertEqual(decoded.ambientEffectIntensity, 0.55, accuracy: 0.001)
+
+        var custom = AppSettings()
+        custom.ambientEffect = .snowfall
+        custom.ambientEffectIntensity = 0.8
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTrip = try JSONDecoder().decode(AppSettings.self, from: encoded)
+        XCTAssertEqual(roundTrip.ambientEffect, .snowfall)
+        XCTAssertEqual(roundTrip.ambientEffectIntensity, 0.8, accuracy: 0.001)
+    }
+
+    func testSnowDriftAccumulationAndCap() {
+        var accum = 0.0
+        for _ in 0..<60 {
+            accum = SnowDriftModel.stepAccumulation(
+                current: accum,
+                activityLevel: 0.9,
+                isCommandRunning: true,
+                dt: 0.1
+            )
+        }
+        XCTAssertEqual(accum, 1.0, accuracy: 0.0001)
+
+        // When idle, snowdrift melts gradually without dropping below zero
+        let afterIdle = SnowDriftModel.stepAccumulation(
+            current: accum,
+            activityLevel: 0.0,
+            isCommandRunning: false,
+            dt: 0.2
+        )
+        XCTAssertLessThan(afterIdle, 1.0)
+        XCTAssertGreaterThan(afterIdle, 0.9)
+    }
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.2.0}"
 TAG="macos-v${VERSION}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MAC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -13,8 +13,8 @@ echo "Preparing macOS release: ${TAG}"
 echo "[1/4] Running local Swift tests..."
 swift test
 
-echo "[2/4] Building tCosmos.app..."
-./scripts/build_app.sh
+echo "[2/4] Building tCosmos.app (v${VERSION})..."
+./scripts/build_app.sh "$VERSION"
 
 echo "[3/4] Packaging release archive..."
 mkdir -p release-artifacts

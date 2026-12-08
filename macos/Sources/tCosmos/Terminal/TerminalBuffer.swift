@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 public enum TerminalCellColor: Equatable, Sendable {
     case `default`
@@ -23,19 +24,22 @@ public struct TerminalCell: Equatable, Sendable {
     public var fg: TerminalCellColor
     public var bg: TerminalCellColor
     public var attrs: TerminalCellAttributes
+    public var hyperlinkId: UInt32
 
-    public static let blank = TerminalCell(char: " ", fg: .default, bg: .default, attrs: [])
+    public static let blank = TerminalCell(char: " ", fg: .default, bg: .default, attrs: [], hyperlinkId: 0)
 
     public init(
         char: Character = " ",
         fg: TerminalCellColor = .default,
         bg: TerminalCellColor = .default,
-        attrs: TerminalCellAttributes = []
+        attrs: TerminalCellAttributes = [],
+        hyperlinkId: UInt32 = 0
     ) {
         self.char = char
         self.fg = fg
         self.bg = bg
         self.attrs = attrs
+        self.hyperlinkId = hyperlinkId
     }
 }
 
@@ -51,6 +55,81 @@ public struct GridPoint: Equatable, Hashable, Comparable, Sendable {
     public static func < (lhs: GridPoint, rhs: GridPoint) -> Bool {
         if lhs.row != rhs.row { return lhs.row < rhs.row }
         return lhs.col < rhs.col
+    }
+}
+
+public struct TerminalCommandBlock: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var promptRow: Int
+    public var commandStartRow: Int?
+    public var commandStartCol: Int?
+    public var outputStartRow: Int?
+    public var endRow: Int?
+    public var exitCode: Int32?
+    public var isRunning: Bool
+    public var commandText: String?
+    public var startedAt: Date?
+    public var finishedAt: Date?
+
+    public init(
+        id: UUID = UUID(),
+        promptRow: Int,
+        commandStartRow: Int? = nil,
+        commandStartCol: Int? = nil,
+        outputStartRow: Int? = nil,
+        endRow: Int? = nil,
+        exitCode: Int32? = nil,
+        isRunning: Bool = false,
+        commandText: String? = nil,
+        startedAt: Date? = nil,
+        finishedAt: Date? = nil
+    ) {
+        self.id = id
+        self.promptRow = promptRow
+        self.commandStartRow = commandStartRow
+        self.commandStartCol = commandStartCol
+        self.outputStartRow = outputStartRow
+        self.endRow = endRow
+        self.exitCode = exitCode
+        self.isRunning = isRunning
+        self.commandText = commandText
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+    }
+
+    public var hasExecuted: Bool {
+        outputStartRow != nil || isRunning || exitCode != nil
+    }
+}
+
+public struct TerminalInlineImage: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var anchorRow: Int
+    public let anchorCol: Int
+    public let rowSpan: Int
+    public let colSpan: Int
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let imageData: Data
+
+    public init(
+        id: UUID = UUID(),
+        anchorRow: Int,
+        anchorCol: Int,
+        rowSpan: Int,
+        colSpan: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        imageData: Data
+    ) {
+        self.id = id
+        self.anchorRow = anchorRow
+        self.anchorCol = anchorCol
+        self.rowSpan = rowSpan
+        self.colSpan = colSpan
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.imageData = imageData
     }
 }
 
@@ -75,6 +154,11 @@ public final class TerminalBuffer {
     public var currentFg: TerminalCellColor = .default
     public var currentBg: TerminalCellColor = .default
     public var currentAttrs: TerminalCellAttributes = []
+    public var currentHyperlinkId: UInt32 = 0
+
+    private var hyperlinkTable: [UInt32: String] = [:]
+    private var hyperlinkReverse: [String: UInt32] = [:]
+    private var nextHyperlinkId: UInt32 = 1
 
     public var scrollTop: Int = 0
     public var scrollBottom: Int
@@ -83,6 +167,13 @@ public final class TerminalBuffer {
     public var applicationCursorKeys: Bool = false
     public var bracketedPaste: Bool = false
     public var mouseTrackingEnabled: Bool = false
+
+    public private(set) var commandBlocks: [TerminalCommandBlock] = []
+    private var activeCommandBlockIndex: Int?
+    private let maxCommandBlocks: Int = 500
+
+    public private(set) var inlineImages: [TerminalInlineImage] = []
+    private let maxInlineImages: Int = 24
 
     public private(set) var revision: UInt64 = 0
 
@@ -149,6 +240,12 @@ public final class TerminalBuffer {
         primaryGrid = Self.makeEmptyGrid(cols: cols, rows: rows)
         if !isAlternateScreen {
             scrollback.removeAll()
+            commandBlocks.removeAll()
+            activeCommandBlockIndex = nil
+            hyperlinkTable.removeAll()
+            hyperlinkReverse.removeAll()
+            currentHyperlinkId = 0
+            inlineImages.removeAll()
         }
         cursorX = 0
         cursorY = 0
@@ -160,7 +257,13 @@ public final class TerminalBuffer {
             cursorX = 0
             lineFeed()
         }
-        let cell = TerminalCell(char: ch, fg: currentFg, bg: currentBg, attrs: currentAttrs)
+        let cell = TerminalCell(
+            char: ch,
+            fg: currentFg,
+            bg: currentBg,
+            attrs: currentAttrs,
+            hyperlinkId: currentHyperlinkId
+        )
         if isAlternateScreen {
             alternateGrid[cursorY][cursorX] = cell
         } else {
@@ -210,7 +313,10 @@ public final class TerminalBuffer {
             if !isAlternateScreen && top == 0 {
                 scrollback.append(grid[0])
                 if scrollback.count > maxScrollback {
-                    scrollback.removeFirst(scrollback.count - maxScrollback)
+                    let dropped = scrollback.count - maxScrollback
+                    scrollback.removeFirst(dropped)
+                    shiftCommandBlocks(by: -dropped)
+                    shiftInlineImages(by: -dropped)
                 }
             }
             if top < bottom {
@@ -268,6 +374,12 @@ public final class TerminalBuffer {
             grid = Self.makeEmptyGrid(cols: cols, rows: rows)
             if mode == 3 && !isAlternateScreen {
                 scrollback.removeAll()
+                commandBlocks.removeAll()
+                activeCommandBlockIndex = nil
+                hyperlinkTable.removeAll()
+                hyperlinkReverse.removeAll()
+                currentHyperlinkId = 0
+                inlineImages.removeAll()
             }
         default:
             break
@@ -392,12 +504,330 @@ public final class TerminalBuffer {
         currentFg = .default
         currentBg = .default
         currentAttrs = []
+        currentHyperlinkId = 0
+        hyperlinkTable.removeAll()
+        hyperlinkReverse.removeAll()
         scrollTop = 0
         scrollBottom = rows - 1
         cursorVisible = true
         applicationCursorKeys = false
         bracketedPaste = false
         mouseTrackingEnabled = false
+        commandBlocks.removeAll()
+        activeCommandBlockIndex = nil
+        inlineImages.removeAll()
+    }
+
+    // MARK: - OSC 133 Command Blocks
+
+    public var currentAbsoluteRow: Int {
+        isAlternateScreen ? cursorY : (scrollback.count + cursorY)
+    }
+
+    public func markPromptStart() {
+        guard !isAlternateScreen else { return }
+        let absRow = currentAbsoluteRow
+        if let idx = activeCommandBlockIndex, idx < commandBlocks.count {
+            if commandBlocks[idx].isRunning {
+                commandBlocks[idx].isRunning = false
+                commandBlocks[idx].endRow = max(commandBlocks[idx].promptRow, absRow - 1)
+                commandBlocks[idx].finishedAt = Date()
+            } else if !commandBlocks[idx].hasExecuted && commandBlocks[idx].promptRow == absRow {
+                // Duplicate prompt start on the exact same row; reuse it.
+                return
+            }
+        }
+        commandBlocks.append(TerminalCommandBlock(promptRow: absRow))
+        if commandBlocks.count > maxCommandBlocks {
+            commandBlocks.removeFirst(commandBlocks.count - maxCommandBlocks)
+        }
+        activeCommandBlockIndex = commandBlocks.count - 1
+        markDirty()
+    }
+
+    public func markCommandStart() {
+        guard !isAlternateScreen else { return }
+        let absRow = currentAbsoluteRow
+        if activeCommandBlockIndex == nil || activeCommandBlockIndex! >= commandBlocks.count {
+            commandBlocks.append(TerminalCommandBlock(promptRow: absRow))
+            activeCommandBlockIndex = commandBlocks.count - 1
+        }
+        guard let idx = activeCommandBlockIndex else { return }
+        commandBlocks[idx].commandStartRow = absRow
+        commandBlocks[idx].commandStartCol = cursorX
+        markDirty()
+    }
+
+    public func markCommandExecuted() {
+        guard !isAlternateScreen else { return }
+        let absRow = currentAbsoluteRow
+        if activeCommandBlockIndex == nil || activeCommandBlockIndex! >= commandBlocks.count {
+            commandBlocks.append(TerminalCommandBlock(promptRow: max(0, absRow - 1)))
+            activeCommandBlockIndex = commandBlocks.count - 1
+        }
+        guard let idx = activeCommandBlockIndex else { return }
+        let cmdText = extractCommandText(for: commandBlocks[idx], executedAtRow: absRow)
+        commandBlocks[idx].outputStartRow = absRow
+        commandBlocks[idx].isRunning = true
+        commandBlocks[idx].startedAt = Date()
+        if let cmdText, !cmdText.isEmpty {
+            commandBlocks[idx].commandText = cmdText
+        }
+        markDirty()
+    }
+
+    public func markCommandFinished(exitCode: Int32?) {
+        guard !isAlternateScreen else { return }
+        guard let idx = activeCommandBlockIndex, idx < commandBlocks.count else { return }
+        let absRow = currentAbsoluteRow
+        let minEnd = commandBlocks[idx].outputStartRow ?? commandBlocks[idx].promptRow
+        let computedEnd: Int
+        if cursorX > 0 {
+            computedEnd = max(minEnd, absRow)
+        } else {
+            computedEnd = max(minEnd, absRow - 1)
+        }
+        commandBlocks[idx].endRow = computedEnd
+        commandBlocks[idx].exitCode = exitCode
+        commandBlocks[idx].isRunning = false
+        commandBlocks[idx].finishedAt = Date()
+        markDirty()
+    }
+
+    public func commandBlock(atAbsoluteRow row: Int) -> TerminalCommandBlock? {
+        for block in commandBlocks.reversed() {
+            let start = block.promptRow
+            let end = block.endRow ?? (block.isRunning ? max(start, totalLinesCount - 1) : start)
+            if row >= start && row <= end {
+                return block
+            }
+        }
+        return nil
+    }
+
+    public func commandBlockOutputText(_ block: TerminalCommandBlock) -> String {
+        let startRow = block.outputStartRow ?? (block.promptRow + 1)
+        let endRow = block.endRow ?? max(startRow, totalLinesCount - 1)
+        guard startRow <= endRow, endRow >= 0 else { return "" }
+        return text(
+            from: GridPoint(row: max(0, startRow), col: 0),
+            to: GridPoint(row: min(totalLinesCount - 1, endRow), col: max(0, cols - 1))
+        )
+    }
+
+    public func previousPromptRow(before currentTopRow: Int) -> Int? {
+        commandBlocks
+            .map(\.promptRow)
+            .last { $0 < currentTopRow }
+    }
+
+    public func nextPromptRow(after currentTopRow: Int) -> Int? {
+        commandBlocks
+            .map(\.promptRow)
+            .first { $0 > currentTopRow }
+    }
+
+    public func tailPreviewLines(maxLines: Int = 6) -> [String] {
+        guard maxLines > 0, totalLinesCount > 0 else { return [] }
+        var collected: [String] = []
+        for row in stride(from: totalLinesCount - 1, through: 0, by: -1) {
+            let raw = String(line(atAbsoluteRow: row).map(\.char))
+                .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+            if !raw.isEmpty {
+                collected.append(raw)
+                if collected.count >= maxLines { break }
+            }
+        }
+        return collected.reversed()
+    }
+
+    // MARK: - OSC 8 Hyperlinks
+
+    public func setHyperlink(uri: String?) {
+        guard let uri, !uri.isEmpty else {
+            currentHyperlinkId = 0
+            return
+        }
+        if let existing = hyperlinkReverse[uri] {
+            currentHyperlinkId = existing
+            return
+        }
+        if hyperlinkTable.count > 2000 {
+            hyperlinkTable.removeAll()
+            hyperlinkReverse.removeAll()
+        }
+        let id = nextHyperlinkId
+        nextHyperlinkId &+= 1
+        if nextHyperlinkId == 0 { nextHyperlinkId = 1 }
+        hyperlinkTable[id] = uri
+        hyperlinkReverse[uri] = id
+        currentHyperlinkId = id
+    }
+
+    public func hyperlinkURI(for id: UInt32) -> String? {
+        guard id != 0 else { return nil }
+        return hyperlinkTable[id]
+    }
+
+    public func hyperlinkRanges(atAbsoluteRow row: Int) -> [(range: Range<Int>, uri: String)] {
+        let cells = line(atAbsoluteRow: row)
+        var out: [(range: Range<Int>, uri: String)] = []
+        var col = 0
+        while col < cells.count {
+            let hid = cells[col].hyperlinkId
+            if hid != 0, let uri = hyperlinkTable[hid] {
+                let start = col
+                while col < cells.count && cells[col].hyperlinkId == hid {
+                    col += 1
+                }
+                out.append((range: start..<col, uri: uri))
+            } else {
+                col += 1
+            }
+        }
+        return out
+    }
+
+    // MARK: - OSC 1337 Inline Images
+
+    @discardableResult
+    public func placeInlineImage(osc1337Payload payload: String) -> Bool {
+        guard !isAlternateScreen else { return false }
+        guard payload.hasPrefix("File=") else { return false }
+        let afterFile = payload.dropFirst("File=".count)
+        guard let colonIdx = afterFile.firstIndex(of: ":") else { return false }
+
+        let argsRaw = String(afterFile[..<colonIdx])
+        let base64Raw = String(afterFile[afterFile.index(after: colonIdx)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var isInline = false
+        var requestedCols: Int?
+        var requestedRows: Int?
+
+        for param in argsRaw.split(separator: ";") {
+            let kv = param.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let k = kv[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let v = kv[1].trimmingCharacters(in: .whitespaces).lowercased()
+            if k == "inline" && (v == "1" || v == "true") {
+                isInline = true
+            } else if k == "width", let n = Int(v), n > 0 {
+                requestedCols = n
+            } else if k == "height", let n = Int(v), n > 0 {
+                requestedRows = n
+            }
+        }
+
+        guard isInline, !base64Raw.isEmpty, let imageData = Data(base64Encoded: base64Raw, options: .ignoreUnknownCharacters) else {
+            return false
+        }
+        guard imageData.count <= 4 * 1024 * 1024 else { return false }
+
+        var pxW = 320
+        var pxH = 200
+        if let src = CGImageSourceCreateWithData(imageData as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            if let w = props[kCGImagePropertyPixelWidth] as? Int, w > 0 { pxW = w }
+            if let h = props[kCGImagePropertyPixelHeight] as? Int, h > 0 { pxH = h }
+        }
+
+        let approxCellW = 8.0
+        let approxCellH = 16.5
+        let maxAvailCols = max(4, cols - cursorX)
+        let naturalCols = max(4, Int(ceil(Double(pxW) / approxCellW)))
+        let colSpan = min(maxAvailCols, max(2, requestedCols ?? naturalCols))
+        let aspectRows = Int(ceil((Double(colSpan) * approxCellW * (Double(pxH) / Double(max(1, pxW)))) / approxCellH))
+        let rowSpan = min(max(1, rows - 1), min(24, max(2, requestedRows ?? aspectRows)))
+
+        let startAbsRow = currentAbsoluteRow
+        let startCol = cursorX
+
+        let item = TerminalInlineImage(
+            anchorRow: startAbsRow,
+            anchorCol: startCol,
+            rowSpan: rowSpan,
+            colSpan: colSpan,
+            pixelWidth: pxW,
+            pixelHeight: pxH,
+            imageData: imageData
+        )
+        inlineImages.append(item)
+        if inlineImages.count > maxInlineImages {
+            inlineImages.removeFirst(inlineImages.count - maxInlineImages)
+        }
+
+        for _ in 0..<rowSpan {
+            lineFeed()
+        }
+        carriageReturn()
+        markDirty()
+        return true
+    }
+
+    private func shiftInlineImages(by delta: Int) {
+        guard delta != 0, !inlineImages.isEmpty else { return }
+        var kept: [TerminalInlineImage] = []
+        kept.reserveCapacity(inlineImages.count)
+        for var img in inlineImages {
+            img.anchorRow += delta
+            if img.anchorRow + img.rowSpan > 0 {
+                kept.append(img)
+            }
+        }
+        inlineImages = kept
+    }
+
+    private func shiftCommandBlocks(by delta: Int) {
+        guard delta != 0, !commandBlocks.isEmpty else { return }
+        var updated: [TerminalCommandBlock] = []
+        updated.reserveCapacity(commandBlocks.count)
+        for var block in commandBlocks {
+            block.promptRow += delta
+            if let csr = block.commandStartRow { block.commandStartRow = csr + delta }
+            if let osr = block.outputStartRow { block.outputStartRow = osr + delta }
+            if let er = block.endRow { block.endRow = er + delta }
+            let lastRow = block.endRow ?? block.outputStartRow ?? block.promptRow
+            if lastRow >= 0 {
+                block.promptRow = max(0, block.promptRow)
+                if let csr = block.commandStartRow { block.commandStartRow = max(0, csr) }
+                if let osr = block.outputStartRow { block.outputStartRow = max(0, osr) }
+                updated.append(block)
+            }
+        }
+        commandBlocks = updated
+        activeCommandBlockIndex = commandBlocks.isEmpty ? nil : (commandBlocks.count - 1)
+    }
+
+    private func extractCommandText(for block: TerminalCommandBlock, executedAtRow: Int) -> String? {
+        if let startRow = block.commandStartRow {
+            let startCol = max(0, block.commandStartCol ?? 0)
+            let lastCmdRow = max(startRow, executedAtRow - (cursorX == 0 ? 1 : 0))
+            let raw = text(
+                from: GridPoint(row: startRow, col: startCol),
+                to: GridPoint(row: lastCmdRow, col: max(0, cols - 1))
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty { return raw }
+        }
+
+        // Fallback when 133;B is absent (e.g. Zsh/Bash preexec): inspect the prompt line(s).
+        let lastRow = max(block.promptRow, executedAtRow - 1)
+        let rawLine = text(
+            from: GridPoint(row: block.promptRow, col: 0),
+            to: GridPoint(row: lastRow, col: max(0, cols - 1))
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawLine.isEmpty else { return nil }
+
+        // Strip common shell prompt suffixes like "% ", "$ ", "❯ ", "➜ ", "# ", "> ".
+        for marker in ["❯ ", "➜ ", "$ ", "% ", "# ", "> "] {
+            if let range = rawLine.range(of: marker, options: .backwards) {
+                let candidate = String(rawLine[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !candidate.isEmpty {
+                    return candidate
+                }
+            }
+        }
+        return rawLine
     }
 
     public func text(from start: GridPoint, to end: GridPoint) -> String {

@@ -47,7 +47,7 @@ export const DoctorModal: React.FC = () => {
             <button className="btn-icon" onClick={() => void load()} disabled={loading} title="Refresh">
               <RefreshCw size={15} />
             </button>
-            <button className="btn-icon" onClick={() => setModal({ kind: "none" })} aria-label="Close">
+            <button className="btn-icon" onClick={() => setModal({ kind: "none" })} title="Close" aria-label="Close">
               <X size={16} />
             </button>
           </div>

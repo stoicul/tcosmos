@@ -45,7 +45,8 @@ public enum ShellDiscoveryService {
             shell: ShellKind,
             candidates: [String],
             args: [String],
-            themeId: String = "cosmos-dark"
+            themeId: String = "default",
+            accentColorHex: String? = nil
         ) {
             let existing = candidates.first { fm.isExecutableFile(atPath: $0) }
             if let path = existing {
@@ -62,6 +63,7 @@ public enum ShellDiscoveryService {
                         envMode: .inherit,
                         envOverlays: [],
                         themeId: themeId,
+                        accentColorHex: accentColorHex ?? shell.defaultAccentHex,
                         closePolicy: .confirmIfActive,
                         isBuiltin: true,
                         available: true,
@@ -81,6 +83,7 @@ public enum ShellDiscoveryService {
                         envMode: .inherit,
                         envOverlays: [],
                         themeId: themeId,
+                        accentColorHex: accentColorHex ?? shell.defaultAccentHex,
                         closePolicy: .confirmIfActive,
                         isBuiltin: true,
                         available: false,
@@ -167,7 +170,25 @@ public enum ShellDiscoveryService {
     }
 
     public static func resolveAllProfiles(doc: ProfilesDocument) -> [ShellProfile] {
-        let builtins = discoverBuiltinProfiles().filter { !doc.hiddenBuiltinIds.contains($0.id) }
+        let builtins = discoverBuiltinProfiles()
+            .filter { !doc.hiddenBuiltinIds.contains($0.id) }
+            .map { profile -> ShellProfile in
+                guard let ov = doc.overrides[profile.id] else { return profile }
+                var copy = profile
+                if let name = ov.name { copy.name = name }
+                if let args = ov.args { copy.args = args }
+                if ov.clearDefaultCwd == true {
+                    copy.defaultCwd = nil
+                } else if let cwd = ov.defaultCwd {
+                    copy.defaultCwd = cwd
+                }
+                if let envMode = ov.envMode { copy.envMode = envMode }
+                if let envOverlays = ov.envOverlays { copy.envOverlays = envOverlays }
+                if let themeId = ov.themeId { copy.themeId = themeId }
+                if let accent = ov.accentColorHex { copy.accentColorHex = accent }
+                if let closePolicy = ov.closePolicy { copy.closePolicy = closePolicy }
+                return copy
+            }
         let fm = FileManager.default
         let customs: [ShellProfile] = doc.customProfiles.map { profile in
             var copy = profile

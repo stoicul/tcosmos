@@ -10,8 +10,67 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### macOS
 - *(None yet)*
 
-### Shared / CI
-- Added workspace agent skills (`.agents/skills/`) and pre-push changelog enforcement.
+## [windows-v0.2.0] - 2026-12-08
+
+### Added
+- In-app auto-updater checking `windows-v*` GitHub Releases with a clickable update pill for background download, install, and restart.
+- Per-terminal text color picker (presets + custom color) in each pane's color profile menu.
+- Tooltips across icon-only buttons and controls.
+- Pane Zen Zoom (`Ctrl+Shift+Z` / pane header button) to temporarily expand a split pane to full view.
+- `OSC 9;4` native progress bars on pane headers and tab chips with auto-clear on prompt return.
+- `OSC 133` command block gutter rails, scrollbar prompt/error minimap ticks, sticky command header, hover copy/rerun actions, and prompt navigation (`Ctrl+Shift+Up/Down`).
+- `Ctrl+Click` clickable `OSC 8` hyperlinks, URLs, `localhost:port`, and `file:line:col` paths, plus inline `#hex` / `rgb(...)` color preview swatches.
+- Broadcast Input mode (`Ctrl+Shift+B` / pane header sync button) with glowing amber safety rim, plus clickable `:PORT` badges detected from terminal output.
+- `OSC 1337` inline image thumbnail rendering and subtle per-profile ambient top-edge glow.
+- Live Workspace Exposé (`Ctrl+Shift+O` / tab bar grid button) showing live terminal snippets, status, and jump-to-pane cards across all workspaces.
+- Extensible Ambient Terminal Effect setting (`None` / `Snowfall` with activity-driven bottom snowdrift accumulation + intensity slider) in Settings and Command Palette.
+
+### Changed
+- Changed default terminal font size to 11.
+- Aligned the collapsed sidebar rail header with the tab bar.
+- Default tab titles now display the active folder name with the full path in the tab tooltip.
+
+## [macos-v0.3.0] - 2026-12-08
+
+### Added
+- Pane Zen Zoom (`Cmd+Shift+Return` / pane header button) to temporarily expand a split pane to full view.
+- `OSC 9;4` native progress bars on pane headers and tab chips with auto-clear on prompt return.
+- `OSC 133` command block gutter rails, clickable scrollbar prompt/error minimap ticks, sticky command header, hover copy/rerun actions, and prompt navigation (`Cmd+Up/Down`).
+- `Cmd+Click` clickable `OSC 8` hyperlinks, URLs, `localhost:port`, and `file:line:col` paths, plus inline `#hex` / `rgb(...)` color preview swatches.
+- Broadcast Input mode (`Cmd+Shift+B` / pane header sync button) with glowing amber safety rim, live `libproc` listening `:PORT` pills, and Git branch/dirty status badges in pane headers.
+- Pixel-aligned vector rendering for Box Drawing, Block Elements, Powerline, and Braille glyphs, `OSC 1337` inline images, and subtle per-profile ambient top-edge glow.
+- Live Workspace Exposé (`Cmd+Shift+O` / tab bar grid button) showing live terminal snippets, status, and jump-to-pane cards across all workspaces.
+- Extensible Ambient Terminal Effect setting (`None` / `Snowfall` with activity-driven bottom snowdrift accumulation + intensity slider) in Settings and Command Palette.
+
+## [macos-v0.2.0] - 2026-12-08
+
+### Added
+- In-app auto-updater checking `macos-v*` GitHub Releases with a clickable update pill for background download, install, and restart.
+- Smart foreground-process tab icons (TypeScript/TS server, Dev Server, Node.js, Python, Rust, Swift, Go, Docker, Kubernetes, Git, SSH, AI, Database, Editor) and proportional output activity glow on tabs.
+- Per-terminal text color picker (preset swatches + custom macOS color picker) in each pane's palette popover.
+- Responsive anchored hover tooltips across collapsed sidebar rail, tab bar, pane headers, and status bar icons.
+
+### Changed
+- Changed default terminal font size to 11.
+- Default tab titles now display the active folder name with the full path in the tab tooltip.
+
+### Fixed
+- Fixed collapsed sidebar layout so the tab bar clears macOS traffic lights cleanly and the collapsed rail background fills its full width.
+- Fixed macOS terminal panes staying at 100×30 on tab switch or initial layout instead of resizing the PTY to the full pane dimensions.
+- Fixed UTF-8 decoding in OSC terminal title sequences (fixes mojibake like `â³` in pane titles).
+
+## [macos-v0.1.0] - 2026-12-08
+
+### Added
+- Native macOS terminal manager (SwiftUI + AppKit + POSIX `openpty` + `libproc` CWD inspection) with dark-cosmos UI parity to Windows.
+- Per-pane headers with live folder leaf badge, OSC 133 command running/exit code/duration indicators, per-pane theme popover, search, split, and restart actions.
+- Non-intrusive shell integration for Zsh (`ZDOTDIR`), Bash (`--init-file`), and Fish (`XDG_DATA_DIRS`) without modifying user dotfiles.
+- 15 terminal color themes (Developer & macOS Classic), vibrancy/backdrop materials, opacity & translucent chrome controls, and customizable workspace folder colors, renaming, and collapsed sidebar switcher.
+- Profile Editor with built-in overrides and env overlays, 3-tab Environment Inspector & Diff, System Doctor, Command Palette, and collapsible sidebar accordions.
+- Crisp `>_` macOS menu bar quick-launcher, cursor styles/blink, double/triple-click selection, multiline paste confirmation, and font zoom shortcuts.
+
+### Fixed
+- Fixed macOS build under Swift 6.3 by running `AppDelegate` startup inside `MainActor.assumeIsolated`.
 
 ## [windows-v0.1.1] - 2026-12-07
 

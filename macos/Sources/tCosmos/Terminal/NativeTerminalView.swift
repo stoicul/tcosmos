@@ -3,84 +3,181 @@ import SwiftUI
 
 public struct NativeTerminalView: NSViewRepresentable {
     @ObservedObject public var session: LiveTerminalSession
+    public let paneId: String
     public let theme: TerminalThemePreset
+    public let textColorOverride: NSColor?
     public let fontFamily: String
     public let fontSize: Double
     public let lineHeight: Double
+    public let cursorStyle: CursorStyle
+    public let cursorBlink: Bool
     public let copyOnSelect: Bool
     public let confirmMultilinePaste: Bool
     public let optionAsMeta: Bool
     public let searchQuery: String
+    public let searchStep: Int
+    public let promptJumpRequest: PromptJumpRequest?
     public let isFocused: Bool
     public let onFocus: () -> Void
+    public let onRequestMultilinePaste: ((String) -> Void)?
+    public let onRequestFind: (() -> Void)?
+    public let onSplitRight: (() -> Void)?
+    public let onSplitDown: (() -> Void)?
+    public let onAdjustFontSize: ((Double) -> Void)?
+    public let onResetFontSize: (() -> Void)?
+    public let onHoveredBlockChanged: ((TerminalCommandBlock?, CGFloat) -> Void)?
+    public let onStickyBlockChanged: ((TerminalCommandBlock?) -> Void)?
+    public let onHoveredLinkChanged: ((DetectedTerminalLink?) -> Void)?
+    public let onSendInputData: ((Data) -> Void)?
 
     public init(
         session: LiveTerminalSession,
+        paneId: String,
         theme: TerminalThemePreset,
+        textColorOverride: NSColor? = nil,
         fontFamily: String,
         fontSize: Double,
         lineHeight: Double,
+        cursorStyle: CursorStyle = .block,
+        cursorBlink: Bool = true,
         copyOnSelect: Bool,
         confirmMultilinePaste: Bool,
         optionAsMeta: Bool,
         searchQuery: String,
+        searchStep: Int = 0,
+        promptJumpRequest: PromptJumpRequest? = nil,
         isFocused: Bool,
-        onFocus: @escaping () -> Void
+        onFocus: @escaping () -> Void,
+        onRequestMultilinePaste: ((String) -> Void)? = nil,
+        onRequestFind: (() -> Void)? = nil,
+        onSplitRight: (() -> Void)? = nil,
+        onSplitDown: (() -> Void)? = nil,
+        onAdjustFontSize: ((Double) -> Void)? = nil,
+        onResetFontSize: (() -> Void)? = nil,
+        onHoveredBlockChanged: ((TerminalCommandBlock?, CGFloat) -> Void)? = nil,
+        onStickyBlockChanged: ((TerminalCommandBlock?) -> Void)? = nil,
+        onHoveredLinkChanged: ((DetectedTerminalLink?) -> Void)? = nil,
+        onSendInputData: ((Data) -> Void)? = nil
     ) {
         self.session = session
+        self.paneId = paneId
         self.theme = theme
+        self.textColorOverride = textColorOverride
         self.fontFamily = fontFamily
         self.fontSize = fontSize
         self.lineHeight = lineHeight
+        self.cursorStyle = cursorStyle
+        self.cursorBlink = cursorBlink
         self.copyOnSelect = copyOnSelect
         self.confirmMultilinePaste = confirmMultilinePaste
         self.optionAsMeta = optionAsMeta
         self.searchQuery = searchQuery
+        self.searchStep = searchStep
+        self.promptJumpRequest = promptJumpRequest
         self.isFocused = isFocused
         self.onFocus = onFocus
+        self.onRequestMultilinePaste = onRequestMultilinePaste
+        self.onRequestFind = onRequestFind
+        self.onSplitRight = onSplitRight
+        self.onSplitDown = onSplitDown
+        self.onAdjustFontSize = onAdjustFontSize
+        self.onResetFontSize = onResetFontSize
+        self.onHoveredBlockChanged = onHoveredBlockChanged
+        self.onStickyBlockChanged = onStickyBlockChanged
+        self.onHoveredLinkChanged = onHoveredLinkChanged
+        self.onSendInputData = onSendInputData
     }
 
     public func makeNSView(context: Context) -> TerminalCanvasNSView {
         let view = TerminalCanvasNSView()
         view.session = session
-        view.onFocus = onFocus
+        view.paneId = paneId
         applyProps(to: view)
         return view
     }
 
     public func updateNSView(_ nsView: TerminalCanvasNSView, context: Context) {
-        if nsView.session !== session {
+        let sessionChanged = nsView.session !== session || nsView.paneId != paneId
+        if sessionChanged {
             nsView.session = session
+            nsView.paneId = paneId
             nsView.scrollOffsetFromBottom = 0
             nsView.selectionStart = nil
             nsView.selectionEnd = nil
+            nsView.resetBlockHoverAndStickyState()
         }
-        nsView.onFocus = onFocus
-        applyProps(to: nsView)
+        applyProps(to: viewOrSelf(nsView))
+        if sessionChanged {
+            nsView.scheduleGridResize()
+        }
+        if let req = promptJumpRequest, req.paneId == paneId {
+            nsView.handlePromptJumpRequest(req)
+        }
         if isFocused && nsView.window?.firstResponder !== nsView {
-            nsView.window?.makeFirstResponder(nsView)
+            // Only steal first responder if no text field/sheet is currently editing.
+            let currentFR = nsView.window?.firstResponder
+            if !(currentFR is NSTextView) {
+                nsView.window?.makeFirstResponder(nsView)
+            }
         }
+        nsView.syncViewportMetadata()
         nsView.needsDisplay = true
     }
 
+    private func viewOrSelf(_ v: TerminalCanvasNSView) -> TerminalCanvasNSView { v }
+
     private func applyProps(to view: TerminalCanvasNSView) {
         view.theme = theme
+        view.textColorOverride = textColorOverride
         view.updateFont(family: fontFamily, size: fontSize, lineHeight: lineHeight)
+        view.cursorStyle = cursorStyle
+        view.cursorBlink = cursorBlink
         view.copyOnSelect = copyOnSelect
         view.confirmMultilinePaste = confirmMultilinePaste
         view.optionAsMeta = optionAsMeta
-        view.searchQuery = searchQuery
+        view.onFocus = onFocus
+        view.onRequestMultilinePaste = onRequestMultilinePaste
+        view.onRequestFind = onRequestFind
+        view.onSplitRight = onSplitRight
+        view.onSplitDown = onSplitDown
+        view.onAdjustFontSize = onAdjustFontSize
+        view.onResetFontSize = onResetFontSize
+        view.onHoveredBlockChanged = onHoveredBlockChanged
+        view.onStickyBlockChanged = onStickyBlockChanged
+        view.onHoveredLinkChanged = onHoveredLinkChanged
+        view.onSendInputData = onSendInputData
+        view.updateSearch(query: searchQuery, step: searchStep)
     }
 }
 
 public final class TerminalCanvasNSView: NSView, NSTextInputClient {
     public weak var session: LiveTerminalSession?
+    public var paneId: String = ""
     public var theme: TerminalThemePreset = .cosmosDark
+    public var textColorOverride: NSColor?
+    public var cursorStyle: CursorStyle = .block
+    public var cursorBlink: Bool = true {
+        didSet {
+            if cursorBlink != oldValue {
+                restartBlinkTimer()
+            }
+        }
+    }
     public var copyOnSelect: Bool = false
     public var confirmMultilinePaste: Bool = true
     public var optionAsMeta: Bool = true
     public var searchQuery: String = ""
     public var onFocus: (() -> Void)?
+    public var onRequestMultilinePaste: ((String) -> Void)?
+    public var onRequestFind: (() -> Void)?
+    public var onSplitRight: (() -> Void)?
+    public var onSplitDown: (() -> Void)?
+    public var onAdjustFontSize: ((Double) -> Void)?
+    public var onResetFontSize: (() -> Void)?
+    public var onHoveredBlockChanged: ((TerminalCommandBlock?, CGFloat) -> Void)?
+    public var onStickyBlockChanged: ((TerminalCommandBlock?) -> Void)?
+    public var onHoveredLinkChanged: ((DetectedTerminalLink?) -> Void)?
+    public var onSendInputData: ((Data) -> Void)?
 
     public var scrollOffsetFromBottom: Int = 0
     public var selectionStart: GridPoint?
@@ -88,14 +185,33 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
 
     private var baseFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private var boldFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .bold)
+    private var italicFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    private var boldItalicFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .bold)
     private var cellWidth: CGFloat = 8
     private var cellHeight: CGFloat = 17
-    private var fontAscent: CGFloat = 13
+    private var rawLineHeight: CGFloat = 16
 
     private var lastFontFamily: String = ""
     private var lastFontSize: Double = 0
     private var lastLineHeight: Double = 0
+    private var lastSearchStep: Int = 0
+    private var activeMatchIndex: Int = 0
     private var markedTextStorage = NSMutableAttributedString()
+    private var cursorBlinkOn: Bool = true
+    private var blinkTimer: Timer?
+    private var trackingArea: NSTrackingArea?
+    private var hoveredBlockId: UUID?
+    private var lastReportedHoveredId: UUID?
+    private var lastReportedHoveredY: CGFloat = -1
+    private var lastReportedStickyBlock: TerminalCommandBlock?
+    private var lastHandledJumpNonce: Int = 0
+    private var isDraggingScrollbar: Bool = false
+    private var contextMenuBlock: TerminalCommandBlock?
+    private var hoveredLink: DetectedTerminalLink?
+    private var lastReportedLink: DetectedTerminalLink?
+    private var commandKeyHeld: Bool = false
+    private var contextMenuLink: DetectedTerminalLink?
+    private var decodedImageCache: [UUID: NSImage] = [:]
 
     public override var acceptsFirstResponder: Bool { true }
     public override var isFlipped: Bool { true }
@@ -103,11 +219,182 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         updateFont(family: "SF Mono", size: 13, lineHeight: 1.25)
+        restartBlinkTimer()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         updateFont(family: "SF Mono", size: 13, lineHeight: 1.25)
+        restartBlinkTimer()
+    }
+
+    deinit {
+        blinkTimer?.invalidate()
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    public func resetBlockHoverAndStickyState() {
+        hoveredBlockId = nil
+        lastReportedHoveredId = nil
+        lastReportedHoveredY = -1
+        lastReportedStickyBlock = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.onHoveredBlockChanged?(nil, 0)
+            self?.onStickyBlockChanged?(nil)
+        }
+    }
+
+    public func handlePromptJumpRequest(_ req: PromptJumpRequest) {
+        guard req.nonce != lastHandledJumpNonce else { return }
+        lastHandledJumpNonce = req.nonce
+        if let targetRow = req.targetRow {
+            scrollPromptIntoView(targetRow)
+        } else if req.direction < 0 {
+            jumpToPreviousPrompt()
+        } else if req.direction > 0 {
+            jumpToNextPrompt()
+        }
+    }
+
+    public func jumpToPreviousPrompt() {
+        guard let buffer = session?.buffer, !buffer.isAlternateScreen else { return }
+        let totalLines = buffer.totalLinesCount
+        let maxOffset = max(0, totalLines - buffer.rows)
+        let clampedOffset = min(max(0, scrollOffsetFromBottom), maxOffset)
+        let topAbsRow = max(0, totalLines - buffer.rows - clampedOffset)
+        if let target = buffer.previousPromptRow(before: topAbsRow) {
+            scrollPromptIntoView(target)
+        }
+    }
+
+    public func jumpToNextPrompt() {
+        guard let buffer = session?.buffer, !buffer.isAlternateScreen else { return }
+        let totalLines = buffer.totalLinesCount
+        let maxOffset = max(0, totalLines - buffer.rows)
+        let clampedOffset = min(max(0, scrollOffsetFromBottom), maxOffset)
+        let topAbsRow = max(0, totalLines - buffer.rows - clampedOffset)
+        if let target = buffer.nextPromptRow(after: topAbsRow) {
+            scrollPromptIntoView(target)
+        } else {
+            scrollOffsetFromBottom = 0
+            syncViewportMetadata()
+            needsDisplay = true
+        }
+    }
+
+    private func scrollPromptIntoView(_ absRow: Int) {
+        guard let buffer = session?.buffer else { return }
+        let totalLines = buffer.totalLinesCount
+        let maxOffset = max(0, totalLines - buffer.rows)
+        let targetTop = max(0, min(absRow, max(0, totalLines - buffer.rows)))
+        let desiredOffset = totalLines - buffer.rows - targetTop
+        scrollOffsetFromBottom = min(max(0, desiredOffset), maxOffset)
+        syncViewportMetadata()
+        needsDisplay = true
+    }
+
+    public func syncViewportMetadata() {
+        guard let buffer = session?.buffer else { return }
+        if buffer.isAlternateScreen {
+            if lastReportedStickyBlock != nil {
+                lastReportedStickyBlock = nil
+                DispatchQueue.main.async { [weak self] in
+                    self?.onStickyBlockChanged?(nil)
+                }
+            }
+            return
+        }
+
+        let totalLines = buffer.totalLinesCount
+        let maxOffset = max(0, totalLines - buffer.rows)
+        let clampedOffset = min(max(0, scrollOffsetFromBottom), maxOffset)
+        let topAbsRow = max(0, totalLines - buffer.rows - clampedOffset)
+
+        let sticky: TerminalCommandBlock? = buffer.commandBlocks.last { block in
+            guard block.hasExecuted else { return false }
+            let endRow = block.endRow ?? max(block.promptRow, totalLines - 1)
+            return block.promptRow < topAbsRow && endRow >= topAbsRow
+        }
+
+        if sticky != lastReportedStickyBlock {
+            lastReportedStickyBlock = sticky
+            DispatchQueue.main.async { [weak self] in
+                self?.onStickyBlockChanged?(sticky)
+            }
+        }
+    }
+
+    private func restartBlinkTimer() {
+        blinkTimer?.invalidate()
+        cursorBlinkOn = true
+        guard cursorBlink else {
+            needsDisplay = true
+            return
+        }
+        blinkTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.window?.firstResponder === self {
+                self.cursorBlinkOn.toggle()
+                self.needsDisplay = true
+            } else if !self.cursorBlinkOn {
+                self.cursorBlinkOn = true
+                self.needsDisplay = true
+            }
+        }
+    }
+
+    public func updateSearch(query: String, step: Int) {
+        let queryChanged = query != searchQuery
+        let stepChanged = step != lastSearchStep
+        searchQuery = query
+        lastSearchStep = step
+        guard !query.isEmpty, let buffer = session?.buffer else {
+            activeMatchIndex = 0
+            return
+        }
+        let matches = buffer.search(query: query)
+        guard !matches.isEmpty else {
+            activeMatchIndex = 0
+            return
+        }
+        if queryChanged {
+            activeMatchIndex = matches.count - 1
+        } else if stepChanged {
+            let delta = step >= 0 ? 1 : -1
+            activeMatchIndex = (activeMatchIndex + delta + matches.count) % matches.count
+        } else {
+            activeMatchIndex = min(activeMatchIndex, matches.count - 1)
+        }
+        if queryChanged || stepChanged {
+            scrollToRow(matches[activeMatchIndex].row)
+        }
+    }
+
+    private func scrollToRow(_ absRow: Int) {
+        guard let buffer = session?.buffer else { return }
+        let totalLines = buffer.totalLinesCount
+        let maxOffset = max(0, totalLines - buffer.rows)
+        let currentTop = max(0, totalLines - buffer.rows - scrollOffsetFromBottom)
+        let currentBottom = currentTop + buffer.rows - 1
+        if absRow < currentTop || absRow > currentBottom {
+            let targetTop = max(0, absRow - buffer.rows / 3)
+            let desiredOffset = totalLines - buffer.rows - targetTop
+            scrollOffsetFromBottom = min(max(0, desiredOffset), maxOffset)
+        }
     }
 
     public func updateFont(family: String, size: Double, lineHeight: Double) {
@@ -117,27 +404,52 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         lastLineHeight = lineHeight
 
         let cgSize = CGFloat(max(9, min(32, size)))
-        let candidate = NSFont(name: family, size: cgSize)
+        let cleanFamily = family
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " '\"")) }
+            .first { !$0.isEmpty } ?? "SF Mono"
+
+        let candidate = NSFont(name: cleanFamily, size: cgSize)
+            ?? NSFont(name: "SF Mono", size: cgSize)
             ?? NSFont.monospacedSystemFont(ofSize: cgSize, weight: .regular)
         baseFont = candidate
         boldFont = NSFontManager.shared.convert(candidate, toHaveTrait: .boldFontMask)
+        italicFont = NSFontManager.shared.convert(candidate, toHaveTrait: .italicFontMask)
+        boldItalicFont = NSFontManager.shared.convert(boldFont, toHaveTrait: .italicFontMask)
 
         let advance = ("W" as NSString).size(withAttributes: [.font: baseFont])
         cellWidth = max(5, ceil(advance.width))
-        let rawLineHeight = ceil(baseFont.ascender - baseFont.descender + baseFont.leading)
+        rawLineHeight = ceil(baseFont.ascender - baseFont.descender + baseFont.leading)
         cellHeight = max(rawLineHeight, ceil(cgSize * CGFloat(max(1.0, lineHeight))))
-        fontAscent = baseFont.ascender
         recomputePtyGridSize()
     }
 
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        recomputePtyGridSize()
+        scheduleGridResize()
+    }
+
+    public override func layout() {
+        super.layout()
+        scheduleGridResize()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleGridResize()
+    }
+
+    public func scheduleGridResize() {
+        guard bounds.width >= 40, bounds.height >= 24 else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.recomputePtyGridSize()
+        }
     }
 
     private func recomputePtyGridSize() {
         guard let session else { return }
-        let horizontalPadding: CGFloat = 16
+        guard bounds.width >= 40, bounds.height >= 24, cellWidth > 0, cellHeight > 0 else { return }
+        let horizontalPadding: CGFloat = 24
         let verticalPadding: CGFloat = 12
         let usableW = max(80, bounds.width - horizontalPadding)
         let usableH = max(40, bounds.height - verticalPadding)
@@ -152,18 +464,67 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         super.draw(dirtyRect)
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // Clear transparent canvas so parent NSVisualEffectView / opacity shines through.
         ctx.clear(bounds)
         guard let session else { return }
 
         let buffer = session.buffer
-        let padX: CGFloat = 8
+        let padX: CGFloat = 12
         let padY: CGFloat = 6
 
         let totalLines = buffer.totalLinesCount
         let maxOffset = max(0, totalLines - buffer.rows)
         let clampedOffset = min(max(0, scrollOffsetFromBottom), maxOffset)
         let topAbsRow = max(0, totalLines - buffer.rows - clampedOffset)
+        let bottomAbsRow = topAbsRow + buffer.rows - 1
+
+        // Draw OSC 133 left-gutter command status rails and subtle hover tint.
+        if !buffer.isAlternateScreen && !buffer.commandBlocks.isEmpty {
+            for block in buffer.commandBlocks {
+                let bStart = block.promptRow
+                let bEnd = block.endRow ?? (block.isRunning ? max(bStart, totalLines - 1) : bStart)
+                if bEnd < topAbsRow || bStart > bottomAbsRow { continue }
+
+                let visStart = max(0, bStart - topAbsRow)
+                let visEnd = min(buffer.rows - 1, bEnd - topAbsRow)
+                guard visEnd >= visStart else { continue }
+
+                let railY = padY + CGFloat(visStart) * cellHeight + 2
+                let railH = max(4, CGFloat(visEnd - visStart + 1) * cellHeight - 4)
+                let isHovered = (hoveredBlockId == block.id)
+
+                if isHovered && block.hasExecuted {
+                    let hoverBgRect = CGRect(
+                        x: 10,
+                        y: padY + CGFloat(visStart) * cellHeight,
+                        width: max(0, bounds.width - 20),
+                        height: CGFloat(visEnd - visStart + 1) * cellHeight
+                    )
+                    ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(0.045).cgColor)
+                    ctx.fill(hoverBgRect)
+                }
+
+                let railColor: NSColor
+                if block.isRunning {
+                    railColor = theme.accent.nsColor.withAlphaComponent(isHovered ? 1.0 : 0.92)
+                } else if let code = block.exitCode {
+                    if code == 0 {
+                        railColor = NSColor(srgbRed: 0.29, green: 0.87, blue: 0.50, alpha: isHovered ? 1.0 : 0.68)
+                    } else {
+                        railColor = NSColor(srgbRed: 0.97, green: 0.44, blue: 0.44, alpha: isHovered ? 1.0 : 0.92)
+                    }
+                } else if block.hasExecuted {
+                    railColor = theme.accent.nsColor.withAlphaComponent(isHovered ? 0.85 : 0.45)
+                } else {
+                    railColor = effectiveForeground.withAlphaComponent(isHovered ? 0.36 : 0.16)
+                }
+
+                let railRect = CGRect(x: 4, y: railY, width: 3, height: railH)
+                let railPath = CGPath(roundedRect: railRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+                ctx.addPath(railPath)
+                ctx.setFillColor(railColor.cgColor)
+                ctx.fillPath()
+            }
+        }
 
         let selectionRange: (GridPoint, GridPoint)? = {
             guard let s = selectionStart, let e = selectionEnd, s != e else { return nil }
@@ -171,13 +532,20 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }()
 
         let searchMatches = searchQuery.isEmpty ? [] : buffer.search(query: searchQuery)
+        let activeMatch: GridPoint? = (!searchMatches.isEmpty && activeMatchIndex < searchMatches.count)
+            ? searchMatches[activeMatchIndex]
+            : nil
+        let textVerticalOffset = max(0, (cellHeight - rawLineHeight) * 0.5)
 
         for visualRow in 0..<buffer.rows {
             let absRow = topAbsRow + visualRow
             let cells = buffer.line(atAbsoluteRow: absRow)
             let y = padY + CGFloat(visualRow) * cellHeight
+            let lineCount = min(cells.count, buffer.cols)
+            let lineStr = String(cells[0..<lineCount].map(\.char))
+            let colorSwatches = TerminalPatternDetector.detectColors(in: lineStr)
 
-            for col in 0..<min(cells.count, buffer.cols) {
+            for col in 0..<lineCount {
                 let cell = cells[col]
                 let x = padX + CGFloat(col) * cellWidth
                 let cellRect = CGRect(x: x, y: y, width: cellWidth, height: cellHeight)
@@ -188,7 +556,11 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
                     return pt >= selA && pt <= selB
                 }()
 
-                let isSearchHit = !searchMatches.isEmpty && searchMatches.contains {
+                let isActiveSearchHit = activeMatch.map {
+                    $0.row == absRow && col >= $0.col && col < ($0.col + searchQuery.count)
+                } ?? false
+
+                let isSearchHit = !isActiveSearchHit && !searchMatches.isEmpty && searchMatches.contains {
                     $0.row == absRow && col >= $0.col && col < ($0.col + searchQuery.count)
                 }
 
@@ -196,12 +568,17 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
                 var bgColor = resolveColor(cell.bg, isForeground: false)
 
                 if cell.attrs.contains(.inverse) {
-                    swap(&fgColor, &bgColor)
+                    let prevFg = fgColor ?? effectiveForeground
+                    let prevBg = bgColor ?? theme.background.nsColor
+                    fgColor = prevBg
+                    bgColor = prevFg
                 }
                 if isSelected {
                     bgColor = theme.selection.nsColor
+                } else if isActiveSearchHit {
+                    bgColor = NSColor.systemOrange.withAlphaComponent(0.65)
                 } else if isSearchHit {
-                    bgColor = NSColor.systemYellow.withAlphaComponent(0.35)
+                    bgColor = NSColor.systemYellow.withAlphaComponent(0.30)
                 }
 
                 if let bg = bgColor {
@@ -210,48 +587,249 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
                 }
 
                 if cell.char != " " {
-                    var finalFg = fgColor ?? theme.foreground.nsColor
+                    var finalFg = fgColor ?? effectiveForeground
                     if cell.attrs.contains(.dim) {
-                        finalFg = finalFg.withAlphaComponent(0.6)
+                        finalFg = finalFg.withAlphaComponent(0.58)
                     }
-                    let font = cell.attrs.contains(.bold) ? boldFont : baseFont
-                    var attrs: [NSAttributedString.Key: Any] = [
-                        .font: font,
-                        .foregroundColor: finalFg,
-                    ]
-                    if cell.attrs.contains(.underline) {
-                        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    let drawnAsVector: Bool = {
+                        guard cell.char.unicodeScalars.count == 1,
+                              let scalar = cell.char.unicodeScalars.first?.value else {
+                            return false
+                        }
+                        return TerminalVectorGlyphs.draw(
+                            scalar: scalar,
+                            in: cellRect,
+                            color: finalFg,
+                            context: ctx
+                        )
+                    }()
+
+                    if !drawnAsVector {
+                        let font: NSFont
+                        let isBold = cell.attrs.contains(.bold)
+                        let isItalic = cell.attrs.contains(.italic)
+                        if isBold && isItalic {
+                            font = boldItalicFont
+                        } else if isBold {
+                            font = boldFont
+                        } else if isItalic {
+                            font = italicFont
+                        } else {
+                            font = baseFont
+                        }
+
+                        var attrs: [NSAttributedString.Key: Any] = [
+                            .font: font,
+                            .foregroundColor: finalFg,
+                        ]
+                        if cell.attrs.contains(.underline) {
+                            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                        }
+                        if cell.attrs.contains(.strikethrough) {
+                            attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                        }
+                        let str = String(cell.char) as NSString
+                        str.draw(at: CGPoint(x: x, y: y + textVerticalOffset), withAttributes: attrs)
                     }
-                    if cell.attrs.contains(.strikethrough) {
-                        attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-                    }
-                    let str = String(cell.char) as NSString
-                    str.draw(at: CGPoint(x: x, y: y + (cellHeight - fontAscent) * 0.25), withAttributes: attrs)
+                }
+
+                if cell.hyperlinkId != 0 {
+                    ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(0.45).cgColor)
+                    ctx.fill(CGRect(x: x, y: y + cellHeight - 1.5, width: cellWidth, height: 1.0))
                 }
             }
+
+            if let hl = hoveredLink, hl.row == absRow {
+                let sCol = max(0, hl.startCol)
+                let eCol = min(lineCount - 1, hl.endCol)
+                if sCol <= eCol {
+                    let ulX = padX + CGFloat(sCol) * cellWidth
+                    let ulW = CGFloat(eCol - sCol + 1) * cellWidth
+                    ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(commandKeyHeld ? 1.0 : 0.72).cgColor)
+                    ctx.fill(CGRect(x: ulX, y: y + cellHeight - 2.0, width: ulW, height: 1.5))
+                }
+            }
+
+            for swatch in colorSwatches {
+                let sCol = max(0, swatch.startCol)
+                let eCol = min(lineCount - 1, swatch.endCol)
+                if sCol <= eCol {
+                    let ulX = padX + CGFloat(sCol) * cellWidth
+                    let ulW = CGFloat(eCol - sCol + 1) * cellWidth
+                    ctx.setFillColor(swatch.nsColor.cgColor)
+                    ctx.fill(CGRect(x: ulX, y: y + cellHeight - 2.0, width: ulW, height: 2.0))
+
+                    // When preceded by a whitespace cell, paint a crisp inline color chip inside it.
+                    if sCol > 0 && cells[sCol - 1].char == " " {
+                        let chipSize = min(8.0, max(5.5, cellWidth - 1.5))
+                        let chipX = padX + CGFloat(sCol - 1) * cellWidth + (cellWidth - chipSize) * 0.5
+                        let chipY = y + (cellHeight - chipSize) * 0.5
+                        let chipRect = CGRect(x: chipX, y: chipY, width: chipSize, height: chipSize)
+                        let chipPath = CGPath(roundedRect: chipRect, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
+                        ctx.addPath(chipPath)
+                        ctx.setFillColor(swatch.nsColor.cgColor)
+                        ctx.fillPath()
+                        ctx.addPath(chipPath)
+                        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor)
+                        ctx.setLineWidth(0.75)
+                        ctx.strokePath()
+                    }
+                }
+            }
+        }
+
+        // Draw OSC 1337 inline images overlapping the visible viewport.
+        if !buffer.isAlternateScreen && !buffer.inlineImages.isEmpty {
+            let viewportRect = CGRect(
+                x: padX,
+                y: padY,
+                width: CGFloat(buffer.cols) * cellWidth,
+                height: CGFloat(buffer.rows) * cellHeight
+            )
+            ctx.saveGState()
+            ctx.clip(to: viewportRect)
+            for img in buffer.inlineImages {
+                let imgEndRow = img.anchorRow + img.rowSpan - 1
+                if imgEndRow < topAbsRow || img.anchorRow > bottomAbsRow { continue }
+
+                let nsImg: NSImage
+                if let cached = decodedImageCache[img.id] {
+                    nsImg = cached
+                } else if let created = NSImage(data: img.imageData) {
+                    decodedImageCache[img.id] = created
+                    if decodedImageCache.count > 32 {
+                        decodedImageCache.removeAll(keepingCapacity: true)
+                        decodedImageCache[img.id] = created
+                    }
+                    nsImg = created
+                } else {
+                    continue
+                }
+
+                let boxX = padX + CGFloat(img.anchorCol) * cellWidth
+                let boxY = padY + CGFloat(img.anchorRow - topAbsRow) * cellHeight
+                let boxW = CGFloat(img.colSpan) * cellWidth
+                let boxH = CGFloat(img.rowSpan) * cellHeight
+
+                let pxW = max(1.0, CGFloat(img.pixelWidth))
+                let pxH = max(1.0, CGFloat(img.pixelHeight))
+                let scale = min(boxW / pxW, boxH / pxH)
+                let drawW = pxW * scale
+                let drawH = pxH * scale
+                let drawRect = CGRect(x: boxX, y: boxY, width: drawW, height: drawH)
+
+                let bgPath = CGPath(roundedRect: drawRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(bgPath)
+                ctx.clip()
+                nsImg.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                ctx.restoreGState()
+            }
+            ctx.restoreGState()
         }
 
         // Draw cursor when scrolled to live bottom.
         if clampedOffset == 0 && buffer.cursorVisible {
             let cx = padX + CGFloat(buffer.cursorX) * cellWidth
             let cy = padY + CGFloat(buffer.cursorY) * cellHeight
-            let cursorRect = CGRect(x: cx, y: cy, width: cellWidth, height: cellHeight)
             let isFirstResponder = window?.firstResponder === self
-            if isFirstResponder {
-                ctx.setFillColor(theme.cursor.nsColor.withAlphaComponent(0.75).cgColor)
-                ctx.fill(cursorRect)
-            } else {
-                ctx.setStrokeColor(theme.cursor.nsColor.cgColor)
+
+            if !isFirstResponder {
+                let cursorRect = CGRect(x: cx, y: cy, width: cellWidth, height: cellHeight)
+                ctx.setStrokeColor(theme.cursor.nsColor.withAlphaComponent(0.7).cgColor)
                 ctx.setLineWidth(1.2)
                 ctx.stroke(cursorRect.insetBy(dx: 0.6, dy: 0.6))
+            } else if !cursorBlink || cursorBlinkOn {
+                ctx.setFillColor(theme.cursor.nsColor.withAlphaComponent(0.85).cgColor)
+                switch cursorStyle {
+                case .block:
+                    let cursorRect = CGRect(x: cx, y: cy, width: cellWidth, height: cellHeight)
+                    ctx.fill(cursorRect)
+                    // Draw character under block cursor in cursorText color for crisp legibility.
+                    let gridRow = buffer.cursorY
+                    let gridCol = buffer.cursorX
+                    let line = buffer.line(atAbsoluteRow: buffer.totalLinesCount - buffer.rows + gridRow)
+                    if gridCol < line.count, line[gridCol].char != " " {
+                        let chStr = String(line[gridCol].char) as NSString
+                        chStr.draw(
+                            at: CGPoint(x: cx, y: cy + textVerticalOffset),
+                            withAttributes: [
+                                .font: line[gridCol].attrs.contains(.bold) ? boldFont : baseFont,
+                                .foregroundColor: theme.cursorText.nsColor,
+                            ]
+                        )
+                    }
+                case .bar:
+                    ctx.fill(CGRect(x: cx, y: cy + 1, width: 2.0, height: cellHeight - 2))
+                case .underline:
+                    ctx.fill(CGRect(x: cx, y: cy + cellHeight - 2.5, width: cellWidth, height: 2.0))
+                }
             }
         }
+
+        // Draw scrollbar minimap (command prompt/error ticks, search ticks, and scroll thumb).
+        let hasMinimapTicks = !buffer.isAlternateScreen && (!buffer.commandBlocks.isEmpty || !searchMatches.isEmpty)
+        if maxOffset > 0 || hasMinimapTicks {
+            let trackX = bounds.width - 8
+            let trackW: CGFloat = 5
+            let trackH = max(24, bounds.height - 12)
+
+            if hasMinimapTicks {
+                let trackBg = CGPath(roundedRect: CGRect(x: trackX, y: 6, width: trackW, height: trackH), cornerWidth: 2, cornerHeight: 2, transform: nil)
+                ctx.addPath(trackBg)
+                ctx.setFillColor(NSColor.white.withAlphaComponent(0.05).cgColor)
+                ctx.fillPath()
+
+                let denom = CGFloat(max(1, totalLines))
+                if !buffer.isAlternateScreen {
+                    for block in buffer.commandBlocks {
+                        let frac = min(1.0, max(0.0, CGFloat(block.promptRow) / denom))
+                        let tickY = 6 + (trackH - 2.5) * frac
+                        let tickColor: NSColor
+                        if block.isRunning {
+                            tickColor = theme.accent.nsColor.withAlphaComponent(0.95)
+                        } else if let code = block.exitCode {
+                            tickColor = code == 0
+                                ? NSColor(srgbRed: 0.29, green: 0.87, blue: 0.50, alpha: 0.85)
+                                : NSColor(srgbRed: 0.97, green: 0.44, blue: 0.44, alpha: 0.95)
+                        } else {
+                            tickColor = effectiveForeground.withAlphaComponent(0.28)
+                        }
+                        ctx.setFillColor(tickColor.cgColor)
+                        ctx.fill(CGRect(x: trackX, y: tickY, width: trackW, height: 2.5))
+                    }
+                }
+
+                for match in searchMatches {
+                    let frac = min(1.0, max(0.0, CGFloat(match.row) / denom))
+                    let tickY = 6 + (trackH - 2) * frac
+                    ctx.setFillColor(NSColor.systemYellow.withAlphaComponent(0.9).cgColor)
+                    ctx.fill(CGRect(x: trackX, y: tickY, width: trackW, height: 2.0))
+                }
+            }
+
+            if maxOffset > 0 {
+                let visibleFraction = CGFloat(buffer.rows) / CGFloat(max(1, totalLines))
+                let thumbH = max(22, trackH * visibleFraction)
+                let scrollProgress = 1.0 - (CGFloat(clampedOffset) / CGFloat(max(1, maxOffset)))
+                let thumbY = 6 + (trackH - thumbH) * scrollProgress
+                let thumbRect = CGRect(x: trackX, y: thumbY, width: trackW, height: thumbH)
+                let thumbPath = CGPath(roundedRect: thumbRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+                ctx.addPath(thumbPath)
+                ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(clampedOffset > 0 ? 0.65 : 0.28).cgColor)
+                ctx.fillPath()
+            }
+        }
+    }
+
+    private var effectiveForeground: NSColor {
+        textColorOverride ?? theme.foreground.nsColor
     }
 
     private func resolveColor(_ color: TerminalCellColor, isForeground: Bool) -> NSColor? {
         switch color {
         case .default:
-            return isForeground ? theme.foreground.nsColor : nil
+            return isForeground ? effectiveForeground : nil
         case .indexed(let idx):
             return xterm256Color(idx)
         case .rgb(let r, let g, let b):
@@ -276,12 +854,12 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         return NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1.0)
     }
 
-    // MARK: - Mouse & Scroll
+    // MARK: - Mouse, Context Menu & Scroll
 
     private func gridPoint(for event: NSEvent) -> GridPoint {
         let local = convert(event.locationInWindow, from: nil)
         guard let buffer = session?.buffer else { return GridPoint(row: 0, col: 0) }
-        let col = min(max(0, Int((local.x - 8) / cellWidth)), buffer.cols - 1)
+        let col = min(max(0, Int((local.x - 12) / cellWidth)), buffer.cols - 1)
         let visualRow = min(max(0, Int((local.y - 6) / cellHeight)), buffer.rows - 1)
         let totalLines = buffer.totalLinesCount
         let maxOffset = max(0, totalLines - buffer.rows)
@@ -290,21 +868,194 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         return GridPoint(row: absRow, col: col)
     }
 
+    private func scrollToMinimapY(_ y: CGFloat) {
+        guard let buffer = session?.buffer else { return }
+        let totalLines = buffer.totalLinesCount
+        let maxOffset = max(0, totalLines - buffer.rows)
+        guard maxOffset > 0 else { return }
+        let trackH = max(24, bounds.height - 12)
+        let frac = min(1.0, max(0.0, (y - 6) / trackH))
+        let targetTop = Int(round(frac * CGFloat(maxOffset)))
+        scrollOffsetFromBottom = min(max(0, maxOffset - targetTop), maxOffset)
+        syncViewportMetadata()
+        needsDisplay = true
+    }
+
+    private func linkAt(point: GridPoint) -> DetectedTerminalLink? {
+        guard let buffer = session?.buffer else { return nil }
+        let cells = buffer.line(atAbsoluteRow: point.row)
+        let lineStr = String(cells.prefix(buffer.cols).map(\.char))
+        let osc8 = buffer.hyperlinkRanges(atAbsoluteRow: point.row)
+        return TerminalPatternDetector
+            .detectLinks(in: lineStr, row: point.row, osc8Ranges: osc8)
+            .first { $0.contains(col: point.col) }
+    }
+
+    public override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        let nextCmd = event.modifierFlags.contains(.command)
+        if nextCmd != commandKeyHeld {
+            commandKeyHeld = nextCmd
+            if hoveredLink != nil {
+                if commandKeyHeld {
+                    NSCursor.pointingHand.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+                needsDisplay = true
+            }
+        }
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        commandKeyHeld = event.modifierFlags.contains(.command)
+        let local = convert(event.locationInWindow, from: nil)
+        let pt = gridPoint(for: event)
+
+        let nextLink = (local.x >= 12 && local.x < bounds.width - 14) ? linkAt(point: pt) : nil
+        if nextLink != hoveredLink {
+            hoveredLink = nextLink
+            needsDisplay = true
+        }
+        if nextLink != lastReportedLink {
+            lastReportedLink = nextLink
+            DispatchQueue.main.async { [weak self] in
+                self?.onHoveredLinkChanged?(nextLink)
+            }
+        }
+        if commandKeyHeld && nextLink != nil {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+
+        guard let buffer = session?.buffer, !buffer.isAlternateScreen else {
+            if hoveredBlockId != nil {
+                hoveredBlockId = nil
+                lastReportedHoveredId = nil
+                DispatchQueue.main.async { [weak self] in self?.onHoveredBlockChanged?(nil, 0) }
+                needsDisplay = true
+            }
+            return
+        }
+        let matched = buffer.commandBlock(atAbsoluteRow: pt.row)
+        let totalLines = buffer.totalLinesCount
+        let maxOffset = max(0, totalLines - buffer.rows)
+        let clampedOffset = min(max(0, scrollOffsetFromBottom), maxOffset)
+        let topAbsRow = max(0, totalLines - buffer.rows - clampedOffset)
+
+        let topY: CGFloat = matched.map { block in
+            let visStart = max(0, block.promptRow - topAbsRow)
+            return 6 + CGFloat(visStart) * cellHeight
+        } ?? 0
+
+        if hoveredBlockId != matched?.id {
+            hoveredBlockId = matched?.id
+            needsDisplay = true
+        }
+        if lastReportedHoveredId != matched?.id || abs(lastReportedHoveredY - topY) > 2 {
+            lastReportedHoveredId = matched?.id
+            lastReportedHoveredY = topY
+            let blockToSend = (matched?.hasExecuted == true && local.x < bounds.width - 14) ? matched : nil
+            DispatchQueue.main.async { [weak self] in
+                self?.onHoveredBlockChanged?(blockToSend, topY)
+            }
+        }
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        if hoveredLink != nil || lastReportedLink != nil {
+            hoveredLink = nil
+            lastReportedLink = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.onHoveredLinkChanged?(nil)
+            }
+            NSCursor.arrow.set()
+            needsDisplay = true
+        }
+        if hoveredBlockId != nil || lastReportedHoveredId != nil {
+            hoveredBlockId = nil
+            lastReportedHoveredId = nil
+            lastReportedHoveredY = -1
+            DispatchQueue.main.async { [weak self] in
+                self?.onHoveredBlockChanged?(nil, 0)
+            }
+            needsDisplay = true
+        }
+    }
+
     public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         onFocus?()
+        cursorBlinkOn = true
+
+        let local = convert(event.locationInWindow, from: nil)
+        if let buffer = session?.buffer,
+           local.x >= bounds.width - 14,
+           buffer.totalLinesCount > buffer.rows {
+            isDraggingScrollbar = true
+            scrollToMinimapY(local.y)
+            return
+        }
+        isDraggingScrollbar = false
+
         let pt = gridPoint(for: event)
+        guard let buffer = session?.buffer else { return }
+
+        if event.modifierFlags.contains(.command), let link = linkAt(point: pt) {
+            TerminalPatternDetector.openLink(link, cwd: session?.cwd.path)
+            return
+        }
+
+        if event.clickCount == 2 {
+            // Word selection
+            let line = buffer.line(atAbsoluteRow: pt.row)
+            guard pt.col < line.count else { return }
+            let isWordChar: (Character) -> Bool = { ch in
+                ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == "." || ch == "/"
+            }
+            var startCol = pt.col
+            var endCol = pt.col
+            while startCol > 0 && isWordChar(line[startCol - 1].char) {
+                startCol -= 1
+            }
+            while endCol + 1 < line.count && isWordChar(line[endCol + 1].char) {
+                endCol += 1
+            }
+            selectionStart = GridPoint(row: pt.row, col: startCol)
+            selectionEnd = GridPoint(row: pt.row, col: endCol)
+            needsDisplay = true
+            return
+        }
+
+        if event.clickCount >= 3 {
+            // Line selection
+            selectionStart = GridPoint(row: pt.row, col: 0)
+            selectionEnd = GridPoint(row: pt.row, col: max(0, buffer.cols - 1))
+            needsDisplay = true
+            return
+        }
+
         selectionStart = pt
         selectionEnd = pt
         needsDisplay = true
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        if isDraggingScrollbar {
+            let local = convert(event.locationInWindow, from: nil)
+            scrollToMinimapY(local.y)
+            return
+        }
         selectionEnd = gridPoint(for: event)
         needsDisplay = true
     }
 
     public override func mouseUp(with event: NSEvent) {
+        if isDraggingScrollbar {
+            isDraggingScrollbar = false
+            return
+        }
         if copyOnSelect,
            let s = selectionStart,
            let e = selectionEnd,
@@ -316,18 +1067,146 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
     }
 
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        window?.makeFirstResponder(self)
+        onFocus?()
+
+        let menu = NSMenu(title: "Terminal")
+        let pt = gridPoint(for: event)
+        contextMenuBlock = session?.buffer.commandBlock(atAbsoluteRow: pt.row)
+        contextMenuLink = linkAt(point: pt)
+
+        if let link = contextMenuLink {
+            let openTitle: String
+            switch link.kind {
+            case .url: openTitle = "Open URL"
+            case .filePath: openTitle = "Open File"
+            }
+            let openItem = NSMenuItem(title: openTitle, action: #selector(ctxOpenLink), keyEquivalent: "")
+            openItem.target = self
+            menu.addItem(openItem)
+
+            let copyLinkItem = NSMenuItem(title: "Copy Link Target", action: #selector(ctxCopyLinkTarget), keyEquivalent: "")
+            copyLinkItem.target = self
+            menu.addItem(copyLinkItem)
+            menu.addItem(.separator())
+        }
+
+        let hasSelection = selectionStart != nil && selectionEnd != nil && selectionStart != selectionEnd
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(ctxCopy), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.isEnabled = hasSelection
+        menu.addItem(copyItem)
+
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(ctxPaste), keyEquivalent: "")
+        pasteItem.target = self
+        menu.addItem(pasteItem)
+
+        let selectAllItem = NSMenuItem(title: "Select All", action: #selector(ctxSelectAll), keyEquivalent: "")
+        selectAllItem.target = self
+        menu.addItem(selectAllItem)
+
+        if let block = contextMenuBlock, block.hasExecuted {
+            menu.addItem(.separator())
+            if let cmd = block.commandText, !cmd.isEmpty {
+                let copyCmdItem = NSMenuItem(title: "Copy Block Command", action: #selector(ctxCopyBlockCommand), keyEquivalent: "")
+                copyCmdItem.target = self
+                menu.addItem(copyCmdItem)
+            }
+            let copyOutItem = NSMenuItem(title: "Copy Block Output", action: #selector(ctxCopyBlockOutput), keyEquivalent: "")
+            copyOutItem.target = self
+            menu.addItem(copyOutItem)
+            if let cmd = block.commandText, !cmd.isEmpty, session?.state == .running {
+                let rerunItem = NSMenuItem(title: "Rerun Command", action: #selector(ctxRerunBlockCommand), keyEquivalent: "")
+                rerunItem.target = self
+                menu.addItem(rerunItem)
+            }
+        }
+
+        if let buffer = session?.buffer, !buffer.commandBlocks.isEmpty {
+            menu.addItem(.separator())
+            let prevItem = NSMenuItem(title: "Previous Prompt (⌘↑)", action: #selector(ctxPrevPrompt), keyEquivalent: "")
+            prevItem.target = self
+            menu.addItem(prevItem)
+            let nextItem = NSMenuItem(title: "Next Prompt (⌘↓)", action: #selector(ctxNextPrompt), keyEquivalent: "")
+            nextItem.target = self
+            menu.addItem(nextItem)
+        }
+
+        menu.addItem(.separator())
+
+        let findItem = NSMenuItem(title: "Find in Terminal...", action: #selector(ctxFind), keyEquivalent: "")
+        findItem.target = self
+        menu.addItem(findItem)
+
+        let clearItem = NSMenuItem(title: "Clear Scrollback", action: #selector(ctxClear), keyEquivalent: "")
+        clearItem.target = self
+        menu.addItem(clearItem)
+
+        menu.addItem(.separator())
+
+        let splitRightItem = NSMenuItem(title: "Split Right", action: #selector(ctxSplitRight), keyEquivalent: "")
+        splitRightItem.target = self
+        menu.addItem(splitRightItem)
+
+        let splitDownItem = NSMenuItem(title: "Split Down", action: #selector(ctxSplitDown), keyEquivalent: "")
+        splitDownItem.target = self
+        menu.addItem(splitDownItem)
+
+        return menu
+    }
+
+    @objc private func ctxCopy() { copySelection() }
+    @objc private func ctxPaste() { pasteClipboard() }
+    @objc private func ctxSelectAll() { selectAllText() }
+    @objc private func ctxOpenLink() {
+        guard let link = contextMenuLink else { return }
+        TerminalPatternDetector.openLink(link, cwd: session?.cwd.path)
+    }
+    @objc private func ctxCopyLinkTarget() {
+        guard let link = contextMenuLink else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link.displayText, forType: .string)
+    }
+    @objc private func ctxCopyBlockCommand() {
+        guard let cmd = contextMenuBlock?.commandText, !cmd.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+    }
+    @objc private func ctxCopyBlockOutput() {
+        guard let block = contextMenuBlock, let text = session?.buffer.commandBlockOutputText(block), !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+    @objc private func ctxRerunBlockCommand() {
+        guard let cmd = contextMenuBlock?.commandText, !cmd.isEmpty else { return }
+        session?.rerunCommand(cmd)
+    }
+    @objc private func ctxPrevPrompt() { jumpToPreviousPrompt() }
+    @objc private func ctxNextPrompt() { jumpToNextPrompt() }
+    @objc private func ctxFind() { onRequestFind?() }
+    @objc private func ctxClear() {
+        session?.buffer.clearAll()
+        scrollOffsetFromBottom = 0
+        resetBlockHoverAndStickyState()
+        needsDisplay = true
+    }
+    @objc private func ctxSplitRight() { onSplitRight?() }
+    @objc private func ctxSplitDown() { onSplitDown?() }
+
     public override func scrollWheel(with event: NSEvent) {
         guard let session else { return }
         if session.buffer.isAlternateScreen {
             let lines = Int(event.scrollingDeltaY > 0 ? 1 : -1)
             let seq = lines > 0 ? "\u{1B}[A" : "\u{1B}[B"
-            session.write(text: seq)
+            sendInput(text: seq)
             return
         }
         let delta = Int(round(event.scrollingDeltaY / 3.0))
         if delta != 0 {
             let maxOffset = max(0, session.buffer.totalLinesCount - session.buffer.rows)
             scrollOffsetFromBottom = min(max(0, scrollOffsetFromBottom + delta), maxOffset)
+            syncViewportMetadata()
             needsDisplay = true
         }
     }
@@ -337,6 +1216,16 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            if event.keyCode == 126 {
+                jumpToPreviousPrompt()
+                return true
+            }
+            if event.keyCode == 125 {
+                jumpToNextPrompt()
+                return true
+            }
+        }
         if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
             switch chars {
             case "c":
@@ -345,10 +1234,23 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
             case "v":
                 pasteClipboard()
                 return true
+            case "a":
+                selectAllText()
+                return true
             case "k":
                 session?.buffer.clearAll()
                 scrollOffsetFromBottom = 0
+                resetBlockHoverAndStickyState()
                 needsDisplay = true
+                return true
+            case "=", "+":
+                onAdjustFontSize?(1)
+                return true
+            case "-":
+                onAdjustFontSize?(-1)
+                return true
+            case "0":
+                onResetFontSize?()
                 return true
             default:
                 break
@@ -360,9 +1262,10 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
     public override func keyDown(with event: NSEvent) {
         guard let session else { return }
         scrollOffsetFromBottom = 0
+        cursorBlinkOn = true
 
         if let special = translateSpecialKey(event, appCursor: session.buffer.applicationCursorKeys) {
-            session.write(text: special)
+            sendInput(text: special)
             return
         }
 
@@ -372,14 +1275,14 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
             let code = scalar.value
             if code >= 0x40 && code <= 0x7E {
                 let ctrlByte = UInt8(code & 0x1F)
-                session.write(data: Data([ctrlByte]))
+                sendInput(data: Data([ctrlByte]))
                 return
             }
         }
 
         if optionAsMeta && flags.contains(.option),
            let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
-            session.write(text: "\u{1B}\(chars)")
+            sendInput(text: "\u{1B}\(chars)")
             return
         }
 
@@ -417,6 +1320,13 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
     }
 
+    public func selectAllText() {
+        guard let buffer = session?.buffer, buffer.totalLinesCount > 0 else { return }
+        selectionStart = GridPoint(row: 0, col: 0)
+        selectionEnd = GridPoint(row: buffer.totalLinesCount - 1, col: max(0, buffer.cols - 1))
+        needsDisplay = true
+    }
+
     public func copySelection() {
         guard let s = selectionStart,
               let e = selectionEnd,
@@ -432,7 +1342,11 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
               let text = NSPasteboard.general.string(forType: .string),
               !text.isEmpty else { return }
 
-        if confirmMultilinePaste && text.contains("\n") {
+        if confirmMultilinePaste && (text.contains("\n") || text.contains("\r")) {
+            if let onRequestMultilinePaste {
+                onRequestMultilinePaste(text)
+                return
+            }
             let alert = NSAlert()
             alert.messageText = "Paste Multiple Lines?"
             alert.informativeText = "Clipboard contains \(text.components(separatedBy: .newlines).count) lines. Pasting may execute multiple commands immediately."
@@ -444,9 +1358,22 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
 
         if session.buffer.bracketedPaste {
-            session.write(text: "\u{1B}[200~\(text)\u{1B}[201~")
+            sendInput(text: "\u{1B}[200~\(text)\u{1B}[201~")
         } else {
-            session.write(text: text)
+            sendInput(text: text)
+        }
+    }
+
+    private func sendInput(text: String) {
+        guard let data = text.data(using: .utf8) else { return }
+        sendInput(data: data)
+    }
+
+    private func sendInput(data: Data) {
+        if let onSendInputData {
+            onSendInputData(data)
+        } else {
+            session?.write(data: data)
         }
     }
 
@@ -462,7 +1389,7 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         } else {
             return
         }
-        session?.write(text: text)
+        sendInput(text: text)
     }
 
     public func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {

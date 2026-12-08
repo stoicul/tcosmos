@@ -62,7 +62,7 @@ tCosmos/
 
 ### macOS (`cd macos`)
 - Tests: `swift test`
-- Release `.app` bundle: `./scripts/build_app.sh`
+- Debug build + release `.app` bundle (run after every `macos/` fix): `cd macos && swift build && sh ./scripts/build_app.sh`
 
 ### Enable Local Git Hooks (once per clone)
 ```sh

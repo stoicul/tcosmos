@@ -12,3 +12,5 @@ DerivedData/
 
 # Build artifacts
 tCosmos.app/
+Assets/
+release-artifacts/

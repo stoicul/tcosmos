@@ -1,3 +1,5 @@
+mod updater;
+
 use diagnostics::{
     format_redacted_failure_report, DiagnosticRecorder, DoctorProfileStatus, DoctorReport,
     EventCategory, EventLevel, LaunchFailureReport, RedactedFailureSummary,
@@ -14,7 +16,7 @@ use shell_adapters::{choose_default_profile, resolve_all_profiles};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tauri::{Manager, RunEvent, State, Window, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, Window, WindowEvent};
 use terminal_core::{
     AppSettings, CloseMode, EnvOverlayOp, EnvironmentBaseMode, PlatformCapabilities, Profile,
     PtyBackend, RecoveryMode, SessionPolicy, TerminalSize, WorkspacesDocument,
@@ -368,7 +370,11 @@ fn diagnostics_compare_environments(
 }
 
 #[tauri::command]
-fn diagnostics_doctor(state: State<'_, AppState>, redacted: Option<bool>) -> DoctorReport {
+fn diagnostics_doctor(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    redacted: Option<bool>,
+) -> DoctorReport {
     let is_redacted = redacted.unwrap_or(true);
     let caps = state.session_manager.capabilities();
     let profiles = state.get_or_discover_profiles(false);
@@ -424,7 +430,7 @@ fn diagnostics_doctor(state: State<'_, AppState>, redacted: Option<bool>) -> Doc
 
     DoctorReport {
         app_name: "tCosmos".to_string(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: app_handle.package_info().version.to_string(),
         generated_at: chrono::Utc::now(),
         redacted: is_redacted,
         capabilities: caps,
@@ -600,6 +606,7 @@ pub fn run() {
     let initial_settings = app_state.storage.load_settings().unwrap_or_default();
     let app = tauri::Builder::default()
         .manage(app_state)
+        .manage(updater::UpdaterState::default())
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
                 let raw_win = win.as_ref().window();
@@ -632,6 +639,9 @@ pub fn run() {
             settings_load,
             settings_save,
             window_set_appearance,
+            updater::updater_app_version,
+            updater::updater_check,
+            updater::updater_install_and_restart,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {

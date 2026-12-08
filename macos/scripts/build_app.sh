@@ -1,7 +1,16 @@
 #!/bin/bash
 set -e
 
-echo "🚀 Building tCosmos in release mode..."
+APP_VERSION="${1:-${APP_VERSION:-}}"
+if [ -z "$APP_VERSION" ]; then
+    TAG_REF="${GITHUB_REF_NAME:-$(git describe --tags --exact-match 2>/dev/null || true)}"
+    if [[ "$TAG_REF" =~ ^macos-v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+        APP_VERSION="${BASH_REMATCH[1]}"
+    fi
+fi
+APP_VERSION="${APP_VERSION:-0.3.0}"
+
+echo "🚀 Building tCosmos v${APP_VERSION} in release mode..."
 swift build -c release
 
 APP_NAME="tCosmos"
@@ -48,7 +57,7 @@ cat <<EOF > "$CONTENTS_DIR/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>$APP_VERSION</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleIconFile</key>

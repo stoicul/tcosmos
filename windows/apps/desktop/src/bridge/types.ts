@@ -324,6 +324,7 @@ export type LayoutNode =
       title?: string | null;
       cwd?: string | null;
       theme?: string | null;
+      textColor?: string | null;
     }
   | {
       type: "split";
@@ -360,6 +361,7 @@ export interface WorkspacesDocument {
 }
 
 export type BackdropEffect = "none" | "acrylic" | "mica" | "tabbed";
+export type AmbientEffect = "none" | "snowfall";
 
 export interface AppSettings {
   schemaVersion: number;
@@ -379,8 +381,40 @@ export interface AppSettings {
   terminalOpacity: number;
   translucentChrome: boolean;
   backdropEffect: BackdropEffect;
+  ambientEffect?: AmbientEffect;
+  ambientEffectIntensity?: number;
   shellIntegrationEnabled: boolean;
 }
+
+export interface AvailableRelease {
+  version: string;
+  tagName: string;
+  releaseNotes: string;
+  htmlUrl: string;
+  assetName: string;
+  downloadUrl: string;
+  assetSize: number;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  availableRelease: AvailableRelease | null;
+}
+
+export type UpdateProgressEvent =
+  | { stage: "downloading"; progress: number | null }
+  | { stage: "extracting" }
+  | { stage: "installing" };
+
+export type UpdateStatus =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "upToDate"; checkedAt: number }
+  | { kind: "available"; release: AvailableRelease }
+  | { kind: "downloading"; release: AvailableRelease; progress: number | null }
+  | { kind: "extracting"; release: AvailableRelease }
+  | { kind: "installing"; release: AvailableRelease }
+  | { kind: "failed"; message: string; release: AvailableRelease | null };
 
 export function shellLabel(shell: ShellKind): string {
   switch (shell) {

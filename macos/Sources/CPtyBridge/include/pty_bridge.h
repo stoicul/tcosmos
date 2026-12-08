@@ -36,6 +36,28 @@ int tcosmos_signal_pty(int master_fd, pid_t pid, int sig);
 /// Returns 0 on success, -1 if unavailable.
 int tcosmos_proc_cwd(pid_t pid, char *buf, size_t buf_len);
 
+/// Queries the foreground process name and command line for a PTY session.
+/// Uses `tcgetpgrp(master_fd)` + `libproc` + `KERN_PROCARGS2`.
+/// Returns 0 on success, or -1 if unavailable.
+int tcosmos_pty_foreground_process(
+    int master_fd,
+    pid_t shell_pid,
+    pid_t *out_fg_pid,
+    char *name_buf,
+    size_t name_len,
+    char *cmdline_buf,
+    size_t cmdline_len
+);
+
+/// Inspects listening TCP sockets across `shell_pid` and its descendant processes via libproc.
+/// Writes unique sorted port numbers (host byte order) into `out_ports`. Returns 0 on success.
+int tcosmos_pty_listening_ports(
+    pid_t shell_pid,
+    uint16_t *out_ports,
+    size_t max_ports,
+    size_t *out_count
+);
+
 /// Looks up the current user's login shell and home directory via `getpwuid(getuid())`.
 /// Returns 0 on success, -1 on error.
 int tcosmos_current_user_info(

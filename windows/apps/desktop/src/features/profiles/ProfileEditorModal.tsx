@@ -135,7 +135,7 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
             <Sliders size={16} />
             <span>{existing ? `Edit Profile — ${existing.name}` : "New Custom Profile"}</span>
           </h2>
-          <button className="btn-icon" onClick={() => setModal({ kind: "none" })} aria-label="Close">
+          <button className="btn-icon" onClick={() => setModal({ kind: "none" })} title="Close" aria-label="Close">
             <X size={16} />
           </button>
         </div>
@@ -188,6 +188,7 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
                   {a}
                   <button
                     className="btn-icon"
+                    title="Remove argument"
                     style={{ padding: 0 }}
                     onClick={() => setArgs(args.filter((_, idx) => idx !== i))}
                   >
@@ -275,6 +276,7 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
                       <td>
                         <button
                           className="btn-icon"
+                          title="Remove environment overlay"
                           onClick={() => setOverrides(overrides.filter((_, idx) => idx !== i))}
                         >
                           <Trash2 size={12} />

@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  AvailableRelease,
   CloseMode,
   CreateSessionOutcome,
   CwdState,
@@ -15,6 +16,8 @@ import type {
   ProfilesListResponse,
   RecoveryMode,
   SessionEvent,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   WorkspacesDocument,
 } from "./types";
 
@@ -95,7 +98,7 @@ const defaultSettings: AppSettings = {
   schemaVersion: 1,
   theme: "midnight-slate",
   fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
-  fontSize: 14,
+  fontSize: 11,
   lineHeight: 1.25,
   scrollbackLines: 10000,
   rendererMode: "auto",
@@ -109,6 +112,8 @@ const defaultSettings: AppSettings = {
   terminalOpacity: 0.92,
   translucentChrome: true,
   backdropEffect: "none",
+  ambientEffect: "none",
+  ambientEffectIntensity: 0.55,
   shellIntegrationEnabled: true,
 };
 
@@ -367,6 +372,28 @@ export const ipc = {
     await invoke("window_set_appearance", {
       appOpacity,
       backdropEffect,
+    });
+  },
+
+  async updaterCheck(force = false): Promise<UpdateCheckResult> {
+    if (!isTauriRuntime()) {
+      return { currentVersion: "0.1.1", availableRelease: null };
+    }
+    return invoke<UpdateCheckResult>("updater_check", { force });
+  },
+
+  async updaterInstallAndRestart(
+    release: AvailableRelease,
+    onProgress: (ev: UpdateProgressEvent) => void,
+  ): Promise<void> {
+    if (!isTauriRuntime()) {
+      throw new Error("Self-update is only available inside the desktop application.");
+    }
+    const channel = new Channel<UpdateProgressEvent>();
+    channel.onmessage = onProgress;
+    await invoke("updater_install_and_restart", {
+      release,
+      onProgress: channel,
     });
   },
 };
