@@ -10,6 +10,12 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### macOS
 - *(None yet)*
 
+## [windows-v0.2.1] - 2026-12-09
+
+### Fixed
+- Enabled `OSC 1337` inline image rendering inside alternate-screen terminal buffers (full-screen TUI apps).
+- Removed duplicate workspace pane focus handlers in the desktop store.
+
 ## [windows-v0.2.0] - 2026-12-08
 
 ### Added

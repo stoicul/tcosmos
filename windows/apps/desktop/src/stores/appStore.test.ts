@@ -1,4 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../features/terminal/terminalRegistry", () => ({
+  getThemePreset: (id: string) => ({ id, label: id, swatchAccent: "#38bdf8" }),
+  terminalRegistry: {
+    setProgressHandler: vi.fn(),
+    setCwdResolver: vi.fn(),
+    setInputHandler: vi.fn(),
+    setPortsHandler: vi.fn(),
+    applySettings: vi.fn(),
+    applyPaneTheme: vi.fn(),
+    applyPaneTextColor: vi.fn(),
+    bindSession: vi.fn(),
+    dispose: vi.fn(),
+    fit: vi.fn(() => null),
+    focus: vi.fn(),
+    reset: vi.fn(),
+    writeOutput: vi.fn(),
+    writeLocalNotice: vi.fn(),
+  },
+}));
+
 import { ipc } from "../bridge/ipc";
 import type { AvailableRelease } from "../bridge/types";
 import { stepSnowAccumulation } from "../features/terminal/AmbientEffectOverlay";

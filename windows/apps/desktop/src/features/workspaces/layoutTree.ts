@@ -1,5 +1,7 @@
 import type { LayoutNode, SplitDirection } from "../../bridge/types";
 
+export type TerminalLeaf = Extract<LayoutNode, { type: "terminal" }>;
+
 export function makePaneId(): string {
   return `pane-${Math.random().toString(36).slice(2, 10)}`;
 }

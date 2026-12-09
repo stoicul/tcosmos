@@ -1199,7 +1199,7 @@ class TerminalRegistry {
     }
     snap.colorSwatches = colorSwatches;
 
-    if (term.buffer.active.type !== "alternate" && entry.images.length > 0) {
+    if (entry.images.length > 0) {
       entry.images = entry.images.filter((img) => !img.marker.isDisposed && img.marker.line >= 0);
       const visibleImages: VisibleInlineImage[] = [];
       for (const img of entry.images) {

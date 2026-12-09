@@ -426,24 +426,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     await get().persistWorkspaces();
   },
 
-  async focusPaneLocation(workspaceId, tabId, paneId) {
-    const targetWs = get().workspaces.find((w) => w.id === workspaceId);
-    const targetTab = targetWs?.tabs.find((t) => t.tabId === tabId);
-    if (!targetWs || !targetTab) return;
-
-    if (get().activeWorkspaceId !== workspaceId) {
-      set({ activeWorkspaceId: workspaceId });
-    }
-    get().selectTab(tabId);
-    const paneIds = collectPaneIds(targetTab.layout);
-    const resolvedPane = paneIds.includes(paneId) ? paneId : paneIds[0] ?? null;
-    if (resolvedPane) {
-      get().focusPane(resolvedPane);
-    }
-    set({ modal: { kind: "none" } });
-    await get().persistWorkspaces();
-  },
-
   async deleteWorkspace(workspaceId) {
     const state = get();
     if (state.workspaces.length <= 1) return;
@@ -463,24 +445,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const nextActive =
       state.activeWorkspaceId === workspaceId ? remaining[0].id : state.activeWorkspaceId;
     set({ workspaces: remaining, activeWorkspaceId: nextActive });
-    await get().persistWorkspaces();
-  },
-
-  async focusPaneLocation(workspaceId, tabId, paneId) {
-    const targetWs = get().workspaces.find((w) => w.id === workspaceId);
-    const targetTab = targetWs?.tabs.find((t) => t.tabId === tabId);
-    if (!targetWs || !targetTab) return;
-
-    if (get().activeWorkspaceId !== workspaceId) {
-      set({ activeWorkspaceId: workspaceId });
-    }
-    get().selectTab(tabId);
-    const paneIds = collectPaneIds(targetTab.layout);
-    const resolvedPane = paneIds.includes(paneId) ? paneId : paneIds[0] ?? null;
-    if (resolvedPane) {
-      get().focusPane(resolvedPane);
-    }
-    set({ modal: { kind: "none" } });
     await get().persistWorkspaces();
   },
 
