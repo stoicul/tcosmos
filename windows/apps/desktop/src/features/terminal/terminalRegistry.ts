@@ -766,6 +766,7 @@ class TerminalRegistry {
 
     terminal.onData((data) => {
       const bytes = encoder.encode(data);
+      this.bumpActivity(entry, Math.max(bytes.length, 24));
       if (this.inputHandler) {
         this.inputHandler(paneId, bytes);
       } else if (entry.sessionId) {
@@ -778,6 +779,7 @@ class TerminalRegistry {
       for (let i = 0; i < data.length; i++) {
         bytes[i] = data.charCodeAt(i) & 0xff;
       }
+      this.bumpActivity(entry, Math.max(bytes.length, 24));
       if (this.inputHandler) {
         this.inputHandler(paneId, bytes);
       } else if (entry.sessionId) {
@@ -948,12 +950,7 @@ class TerminalRegistry {
       return;
     }
     if (bytes.length > 4) {
-      const now = performance.now();
-      const elapsedSec = entry.lastOutputAt > 0 ? Math.max(0, (now - entry.lastOutputAt) / 1000) : 0;
-      const decayed = entry.activityLevel * Math.exp(-elapsedSec * 1.8);
-      const impulse = Math.min(1, Math.log10(bytes.length + 1) / 3.8);
-      entry.activityLevel = Math.min(1, Math.max(decayed * 0.65 + impulse * 0.55, impulse));
-      entry.lastOutputAt = now;
+      this.bumpActivity(entry, bytes.length);
     }
     if (this.onPortsDetected && bytes.length > 8) {
       const text = decoder.decode(bytes);
@@ -1218,6 +1215,15 @@ class TerminalRegistry {
     }
 
     return snap;
+  }
+
+  private bumpActivity(entry: LiveTerminalEntry, byteCount: number): void {
+    const now = performance.now();
+    const elapsedSec = entry.lastOutputAt > 0 ? Math.max(0, (now - entry.lastOutputAt) / 1000) : 0;
+    const decayed = entry.activityLevel * Math.exp(-elapsedSec * 1.8);
+    const impulse = Math.min(1, Math.log10(byteCount + 1) / 3.8);
+    entry.activityLevel = Math.min(1, Math.max(decayed * 0.65 + impulse * 0.55, impulse));
+    entry.lastOutputAt = now;
   }
 
   getActivityLevel(paneId: string): number {

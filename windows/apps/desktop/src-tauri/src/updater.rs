@@ -15,7 +15,7 @@ const TAG_PREFIX: &str = "windows-v";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
@@ -229,8 +229,10 @@ fn apply_hidden_flags(cmd: &mut Command, detached: bool) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Never combine CREATE_NO_WINDOW with DETACHED_PROCESS: Windows PowerShell 5.1
+        // exits immediately with status 0 without executing its script when DETACHED_PROCESS is set.
         let flags = if detached {
-            CREATE_NO_WINDOW | DETACHED_PROCESS
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         } else {
             CREATE_NO_WINDOW
         };
@@ -527,12 +529,13 @@ fn spawn_windows_relaunch_helper(work_dir: &Path, staged_exe: &Path) -> Result<(
     [Parameter(Mandatory=$true)][string]$TargetExe,
     [Parameter(Mandatory=$true)][string]$WorkDir
 )
-for ($i = 0; $i -lt 150; $i++) {
+for ($i = 0; $i -lt 300; $i++) {
     if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 100
 }
 $backup = "$TargetExe.bak"
 $installed = $false
+$lastError = $null
 for ($i = 0; $i -lt 25; $i++) {
     try {
         if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
@@ -542,6 +545,7 @@ for ($i = 0; $i -lt 25; $i++) {
         $installed = $true
         break
     } catch {
+        $lastError = $_.Exception.Message
         Start-Sleep -Milliseconds 200
     }
 }
@@ -549,10 +553,14 @@ if (-not $installed) {
     if ((Test-Path -LiteralPath $backup) -and (-not (Test-Path -LiteralPath $TargetExe))) {
         Move-Item -LiteralPath $backup -Destination $TargetExe -Force -ErrorAction SilentlyContinue
     }
+    if ($lastError) {
+        Set-Content -LiteralPath (Join-Path $WorkDir "update-error.log") -Value $lastError -ErrorAction SilentlyContinue
+    }
     exit 1
 }
+$targetDir = Split-Path -Parent $TargetExe
+Start-Process -FilePath $TargetExe -WorkingDirectory $targetDir
 Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
-Start-Process -FilePath $TargetExe
 "#;
 
     fs::write(&script_path, script_contents)

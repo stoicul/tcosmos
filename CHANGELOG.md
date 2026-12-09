@@ -10,6 +10,12 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### macOS
 - *(None yet)*
 
+## [windows-v0.2.2] - 2026-12-09
+
+### Fixed
+- Fixed Windows in-app updater failing to replace the executable and relaunch due to `DETACHED_PROCESS` causing the PowerShell update helper to exit early.
+- Fixed Snowfall ambient effect so bottom snowdrift piles up during terminal inactivity and melts back down when typing or running commands.
+
 ## [windows-v0.2.1] - 2026-12-09
 
 ### Fixed

@@ -47,10 +47,12 @@ export function stepSnowAccumulation(
   const clampedDt = Math.min(0.25, Math.max(0, dt));
   const drive = Math.min(1, Math.max(activityLevel, isCommandRunning ? 0.35 : 0));
   if (drive > 0.03) {
-    const growthRate = 0.1 + 0.38 * drive;
-    return Math.min(1, current + clampedDt * growthRate);
+    // Active typing, output bursts, or running commands melt the accumulated snowdrift.
+    const meltRate = 0.14 + 0.45 * drive;
+    return Math.max(0, current - clampedDt * meltRate);
   }
-  return Math.max(0, current - clampedDt * 0.035);
+  const idleGrowthRate = 0.055;
+  return Math.min(1, current + clampedDt * idleGrowthRate);
 }
 
 export const AmbientEffectOverlay: React.FC<Props> = ({

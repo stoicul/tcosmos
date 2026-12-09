@@ -388,15 +388,18 @@ describe("OSC 9;4 progress parsing and pane zoom", () => {
     expect(useAppStore.getState().settings.ambientEffectIntensity).toBe(0.75);
   });
 
-  it("accumulates bottom snowdrift proportionally to activity with cap and idle melt", () => {
+  it("piles up bottom snowdrift during inactivity and melts on typing or running commands", () => {
     let accum = 0;
-    for (let i = 0; i < 60; i++) {
-      accum = stepSnowAccumulation(accum, 0.9, true, 0.1);
+    for (let i = 0; i < 200; i++) {
+      accum = stepSnowAccumulation(accum, 0, false, 0.1);
     }
     expect(accum).toBe(1);
 
-    const afterIdle = stepSnowAccumulation(accum, 0, false, 0.2);
-    expect(afterIdle).toBeLessThan(1);
-    expect(afterIdle).toBeGreaterThan(0.9);
+    const afterTyping = stepSnowAccumulation(accum, 0.4, false, 0.2);
+    expect(afterTyping).toBeLessThan(1);
+    expect(afterTyping).toBeGreaterThan(0.8);
+
+    const afterRunning = stepSnowAccumulation(afterTyping, 0, true, 0.2);
+    expect(afterRunning).toBeLessThan(afterTyping);
   });
 });
