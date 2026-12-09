@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { shellShortBadge } from "../bridge/types";
 import { useAppStore } from "../stores/appStore";
+import { AppLogo } from "./AppLogo";
 
 export const Sidebar: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
@@ -123,7 +124,7 @@ export const Sidebar: React.FC = () => {
     <aside className="sidebar" aria-label="Workspaces and Profiles">
       <div className="sidebar-collapse-row">
         <div className="brand" style={{ paddingRight: 0 }}>
-          <span className="brand-dot" />
+          <AppLogo size={18} />
           <span style={{ fontSize: 12 }}>tCosmos</span>
         </div>
         <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>

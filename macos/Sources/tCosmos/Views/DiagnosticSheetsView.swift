@@ -15,31 +15,65 @@ public struct AppLogoView: View {
             let center = CGPoint(x: w / 2, y: h / 2)
 
             var ring = Path()
-            ring.addEllipse(in: CGRect(x: -w * 0.45, y: -h * 0.18, width: w * 0.90, height: h * 0.36))
+            ring.addEllipse(in: CGRect(x: -w * 0.44, y: -h * 0.17, width: w * 0.88, height: h * 0.34))
             let ringTransform = CGAffineTransform(translationX: center.x, y: center.y)
                 .rotated(by: -32 * .pi / 180)
             ctx.stroke(
                 ring.applying(ringTransform),
                 with: .color(CosmosBrandTheme.skyAccent),
-                lineWidth: max(1.2, size * 0.06)
+                lineWidth: max(1.1, size * 0.055)
             )
 
-            let coreRect = CGRect(x: center.x - w * 0.28, y: center.y - h * 0.28, width: w * 0.56, height: h * 0.56)
-            ctx.fill(Path(ellipseIn: coreRect), with: .color(CosmosBrandTheme.deepCharcoal))
-            ctx.stroke(Path(ellipseIn: coreRect), with: .color(CosmosBrandTheme.royalBlue), lineWidth: max(1.4, size * 0.08))
+            let coreR = w * 0.27
+            let coreRect = CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2)
+            let corePath = Path(ellipseIn: coreRect)
+            let gradCenter = CGPoint(x: w * 0.50, y: h * 0.45)
+            ctx.fill(
+                corePath,
+                with: .radialGradient(
+                    Gradient(colors: [Color(red: 0.118, green: 0.227, blue: 0.373), CosmosBrandTheme.deepCharcoal]),
+                    center: gradCenter,
+                    startRadius: 0,
+                    endRadius: coreR * 1.15
+                )
+            )
+            ctx.stroke(corePath, with: .color(CosmosBrandTheme.royalBlue), lineWidth: max(1.2, size * 0.062))
 
-            let dotR = max(1.3, size * 0.065)
-            let spacing = size * 0.13
-            let colors: [Color] = [
-                CosmosBrandTheme.stateRunning,
-                CosmosBrandTheme.stateWarning,
-                CosmosBrandTheme.stateInfo,
-            ]
-            for (idx, color) in colors.enumerated() {
-                let dx = CGFloat(idx - 1) * spacing
-                let r = CGRect(x: center.x + dx - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2)
-                ctx.fill(Path(ellipseIn: r), with: .color(color))
+            // Scale 0..100 Observatory glyph coordinates 1.2x around (50, 50)
+            let pt: (CGFloat, CGFloat) -> CGPoint = { x, y in
+                let sx = 50.0 + (x - 50.0) * 1.2
+                let sy = 50.0 + (y - 50.0) * 1.2
+                return CGPoint(x: sx * 0.01 * w, y: sy * 0.01 * h)
             }
+
+            var tPath = Path()
+            tPath.move(to: pt(48.0, 36.0))
+            tPath.addLine(to: pt(48.0, 42.2))
+            tPath.addLine(to: pt(54.0, 42.2))
+            tPath.addLine(to: pt(54.0, 45.4))
+            tPath.addLine(to: pt(48.0, 45.4))
+            tPath.addLine(to: pt(48.0, 55.2))
+            tPath.addCurve(to: pt(52.3, 59.1), control1: pt(48.0, 57.8), control2: pt(49.5, 59.1))
+            tPath.addCurve(to: pt(55.8, 58.2), control1: pt(53.6, 59.1), control2: pt(54.8, 58.8))
+            tPath.addLine(to: pt(56.8, 61.2))
+            tPath.addCurve(to: pt(51.3, 62.5), control1: pt(55.3, 62.0), control2: pt(53.4, 62.5))
+            tPath.addCurve(to: pt(44.0, 55.3), control1: pt(46.4, 62.5), control2: pt(44.0, 59.9))
+            tPath.addLine(to: pt(44.0, 45.4))
+            tPath.addLine(to: pt(40.3, 45.4))
+            tPath.addCurve(to: pt(44.0, 42.2), control1: pt(40.5, 43.7), control2: pt(41.6, 42.5))
+            tPath.addLine(to: pt(44.0, 37.8))
+            tPath.closeSubpath()
+
+            ctx.fill(tPath, with: .color(Color(red: 0.941, green: 0.976, blue: 1.0)))
+
+            let nodeCenter = pt(57.6, 43.8)
+            let haloR = max(1.1, size * 0.053)
+            let haloRect = CGRect(x: nodeCenter.x - haloR, y: nodeCenter.y - haloR, width: haloR * 2, height: haloR * 2)
+            ctx.fill(Path(ellipseIn: haloRect), with: .color(CosmosBrandTheme.skyAccent.opacity(0.22)))
+
+            let nodeR = max(0.7, size * 0.030)
+            let nodeRect = CGRect(x: nodeCenter.x - nodeR, y: nodeCenter.y - nodeR, width: nodeR * 2, height: nodeR * 2)
+            ctx.fill(Path(ellipseIn: nodeRect), with: .color(CosmosBrandTheme.skyAccent))
         }
         .frame(width: size, height: size)
     }

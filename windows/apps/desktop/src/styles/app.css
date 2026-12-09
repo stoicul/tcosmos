@@ -225,14 +225,6 @@ button:disabled {
   padding-right: 6px;
 }
 
-.brand-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: radial-gradient(circle, #38bdf8 0%, #2563eb 100%);
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
-}
-
 .palette-trigger {
   flex: 1;
   max-width: 440px;

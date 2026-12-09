@@ -190,7 +190,7 @@ public struct DashboardView: View {
                                 }
                             } else {
                                 VStack(spacing: 14) {
-                                    CosmosBrandDot(size: 20)
+                                    AppLogoView(size: 44)
                                     Text("No active terminal tab")
                                         .font(.system(size: 13))
                                         .foregroundColor(CosmosUI.textSecondary)
@@ -476,7 +476,7 @@ public struct SidebarView: View {
             // Aligned 38px top header leaving room on the left for macOS traffic lights
             HStack(spacing: 8) {
                 Spacer().frame(width: 72)
-                CosmosBrandDot(size: 9)
+                AppLogoView(size: 18)
                 Text("tCosmos")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(CosmosUI.textPrimary)

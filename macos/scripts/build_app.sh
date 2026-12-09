@@ -8,7 +8,7 @@ if [ -z "$APP_VERSION" ]; then
         APP_VERSION="${BASH_REMATCH[1]}"
     fi
 fi
-APP_VERSION="${APP_VERSION:-0.3.0}"
+APP_VERSION="${APP_VERSION:-0.3.1}"
 
 echo "🚀 Building tCosmos v${APP_VERSION} in release mode..."
 swift build -c release
@@ -28,8 +28,8 @@ mkdir -p "$RESOURCES_DIR"
 cp ".build/release/$APP_NAME" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
-# Generate icon if Assets/AppIcon.icns doesn't exist yet
-if [ ! -f "Assets/AppIcon.icns" ] && [ -f "scripts/generate_icon.swift" ]; then
+# Generate icon if Assets/AppIcon.icns is missing or out of date
+if [ -f "scripts/generate_icon.swift" ] && { [ ! -f "Assets/AppIcon.icns" ] || [ "scripts/generate_icon.swift" -nt "Assets/AppIcon.icns" ]; }; then
     echo "🎨 Generating AppIcon.icns..."
     swift scripts/generate_icon.swift || true
 fi

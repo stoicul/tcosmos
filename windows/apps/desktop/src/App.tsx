@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minimize2, Plus, Radio, X } from "lucide-react";
 import { isTauriRuntime } from "./bridge/ipc";
 import { shellSyntaxHint } from "./bridge/types";
+import { AppLogo } from "./components/AppLogo";
 import { CommandPalette } from "./components/CommandPalette";
 import { ExposeModal } from "./components/ExposeModal";
 import { Sidebar } from "./components/Sidebar";
@@ -220,6 +221,7 @@ export const App: React.FC = () => {
                   color: "var(--text-secondary)",
                 }}
               >
+                <AppLogo size={44} />
                 <div style={{ fontSize: 16, fontWeight: 600, color: "var(--text-primary)" }}>
                   No open terminal tabs
                 </div>

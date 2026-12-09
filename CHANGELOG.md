@@ -10,6 +10,18 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### macOS
 - *(None yet)*
 
+## [windows-v0.2.3] - 2026-12-09
+
+### Changed
+- Updated the tCosmos app icon and in-app logo to the Observatory orbital `t` mark with a glowing cyan node.
+- Added the new Observatory logo to the sidebar header and empty terminal state.
+
+## [macos-v0.3.1] - 2026-12-09
+
+### Changed
+- Updated the tCosmos app icon and in-app logo to the Observatory orbital `t` mark with a glowing cyan node.
+- Updated the sidebar header and empty terminal state to use the Observatory logo mark.
+
 ## [windows-v0.2.2] - 2026-12-09
 
 ### Fixed
