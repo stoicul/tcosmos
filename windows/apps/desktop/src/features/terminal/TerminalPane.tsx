@@ -1,10 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlignLeft,
+  ArrowDown,
   ArrowUp,
-  Check,
+  CheckSquare,
+  Clipboard,
   Columns,
   Copy,
+  ExternalLink,
+  Link2,
   Maximize2,
   Minimize2,
   Palette,
@@ -13,6 +18,8 @@ import {
   RotateCw,
   Rows,
   Search,
+  Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { shellShortBadge } from "../../bridge/types";
@@ -21,7 +28,8 @@ import { LaunchFailurePanel } from "../diagnostics/LaunchFailurePanel";
 import { collectPaneIds } from "../workspaces/layoutTree";
 import { AmbientEffectOverlay } from "./AmbientEffectOverlay";
 import { OscProgressBar } from "./OscProgressBar";
-import type { CommandBlockRail, CommandBlockSnapshot } from "./commandBlocks";
+import { SubprocessLensOverlay } from "./SubprocessLensOverlay";
+import type { CommandBlockSnapshot } from "./commandBlocks";
 import { openExternalLink } from "./linksAndColors";
 import { formatProgressBadge } from "./oscProgress";
 import {
@@ -59,6 +67,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
   const startedRef = useRef(false);
   const themeBtnRef = useRef<HTMLButtonElement | null>(null);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -70,9 +79,15 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
     ticks: [],
     stickyBlock: null,
   });
-  const [hoveredRail, setHoveredRail] = useState<CommandBlockRail | null>(null);
-  const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
+  const [hoveredRailId, setHoveredRailId] = useState<string | null>(null);
   const [hoveredLinkHint, setHoveredLinkHint] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    left: number;
+    top: number;
+    hasSelection: boolean;
+    block: { id: string; commandText: string | null; hasExecuted: boolean } | null;
+    linkHint: string | null;
+  } | null>(null);
 
   const isFocused = focusedPaneId === paneId;
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
@@ -156,17 +171,27 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
       if (themeMenuOpen && e.key === "Escape") {
         setThemeMenuOpen(false);
       }
+      if (contextMenu && e.key === "Escape") {
+        setContextMenu(null);
+      }
     };
     const onMouseDown = (e: MouseEvent) => {
-      if (!themeMenuOpen) return;
       const target = e.target as Node;
       if (
+        themeMenuOpen &&
         themeMenuRef.current &&
         !themeMenuRef.current.contains(target) &&
         themeBtnRef.current &&
         !themeBtnRef.current.contains(target)
       ) {
         setThemeMenuOpen(false);
+      }
+      if (
+        contextMenu &&
+        contextMenuRef.current &&
+        !contextMenuRef.current.contains(target)
+      ) {
+        setContextMenu(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -175,7 +200,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("mousedown", onMouseDown);
     };
-  }, [isFocused, searchOpen, themeMenuOpen, paneId]);
+  }, [isFocused, searchOpen, themeMenuOpen, contextMenu, paneId]);
 
   const handleClose = () => {
     const policy = profile?.closePolicy ?? settings.defaultClosePolicy;
@@ -588,7 +613,23 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
       <div
         className="xterm-stage"
         style={{ display: pane?.failureReport ? "none" : "flex" }}
-        onMouseLeave={() => setHoveredRail(null)}
+        onMouseLeave={() => setHoveredRailId(null)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          focusPane(paneId);
+          const menuW = 228;
+          const menuH = 340;
+          const left = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+          const top = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+          setContextMenu({
+            left,
+            top,
+            hasSelection: terminalRegistry.hasSelection(paneId),
+            block: terminalRegistry.getBlockAtClientY(paneId, e.clientY),
+            linkHint: hoveredLinkHint,
+          });
+        }}
       >
         <div
           className="profile-ambient-glow"
@@ -679,7 +720,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
         {blockSnapshot.rails.length > 0 && (
           <div className="command-gutter-overlay" aria-hidden="true">
             {blockSnapshot.rails.map((rail) => {
-              const isHovered = hoveredRail?.id === rail.id;
+              const isHovered = hoveredRailId === rail.id;
               return (
                 <div
                   key={rail.id}
@@ -690,7 +731,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
                   }}
                   title={rail.commandText ? `${rail.commandText} (${rail.status})` : `Command (${rail.status})`}
                   onMouseEnter={() => {
-                    if (rail.hasExecuted) setHoveredRail(rail);
+                    if (rail.hasExecuted) setHoveredRailId(rail.id);
                   }}
                 />
               );
@@ -768,57 +809,218 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
           </div>
         )}
 
-        {/* Hovered Block Quick Toolbar */}
-        {hoveredRail && hoveredRail.hasExecuted && !searchOpen && (
-          <div
-            className="block-action-pill"
-            style={{
-              top: `max(${blockSnapshot.stickyBlock ? "30px" : "6px"}, calc(6px + (100% - 12px) * ${(hoveredRail.topPct / 100).toFixed(4)}))`,
-            }}
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            {hoveredRail.commandText && (
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ padding: "2px 6px", fontSize: 10.5, display: "inline-flex", alignItems: "center", gap: 3 }}
-                title={`Copy command: ${hoveredRail.commandText}`}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(hoveredRail.commandText!);
-                  setCopiedCmdId(hoveredRail.id);
-                  window.setTimeout(() => setCopiedCmdId(null), 900);
-                }}
-              >
-                {copiedCmdId === hoveredRail.id ? <Check size={10} /> : <Copy size={10} />}
-                <span>{copiedCmdId === hoveredRail.id ? "Copied" : "Cmd"}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ padding: "2px 6px", fontSize: 10.5 }}
-              title="Copy block output"
-              onClick={() => {
-                const out = terminalRegistry.getBlockOutputText(paneId, hoveredRail.id);
-                if (out) void navigator.clipboard?.writeText(out);
-              }}
-            >
-              Output
-            </button>
-            {hoveredRail.commandText && pane?.state === "running" && (
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ padding: "2px 5px", fontSize: 10.5, display: "inline-flex", alignItems: "center" }}
-                title={`Rerun: ${hoveredRail.commandText}`}
-                onClick={() => terminalRegistry.rerunCommand(paneId, hoveredRail.commandText!)}
-              >
-                <RotateCw size={10} />
-              </button>
-            )}
-          </div>
+        {/* Subprocess Bubbles & Lens Inspector (top-right, depth >= 2) */}
+        {!searchOpen && (
+          <SubprocessLensOverlay
+            paneId={paneId}
+            sessionId={pane?.sessionId ?? null}
+            isRunning={pane?.state === "running"}
+            subprocesses={pane?.subprocesses ?? []}
+            accentColor={themePreset.swatchAccent}
+            topOffset={blockSnapshot.stickyBlock ? 34 : 8}
+          />
         )}
       </div>
+
+      {contextMenu &&
+        createPortal(
+          <div
+            ref={contextMenuRef}
+            className="dropdown-menu portal-dropdown terminal-context-menu"
+            style={{ left: contextMenu.left, top: contextMenu.top }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {contextMenu.linkHint && (
+              <>
+                <button
+                  type="button"
+                  className="terminal-ctx-item"
+                  onClick={() => {
+                    openExternalLink(contextMenu.linkHint!);
+                    setContextMenu(null);
+                  }}
+                >
+                  <ExternalLink size={13} />
+                  <span>Open Link</span>
+                </button>
+                <button
+                  type="button"
+                  className="terminal-ctx-item"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(contextMenu.linkHint!);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Link2 size={13} />
+                  <span>Copy Link Target</span>
+                </button>
+                <div className="ctx-sep" />
+              </>
+            )}
+
+            <button
+              type="button"
+              className="terminal-ctx-item"
+              disabled={!contextMenu.hasSelection}
+              onClick={() => {
+                terminalRegistry.copySelection(paneId);
+                setContextMenu(null);
+                terminalRegistry.focus(paneId);
+              }}
+            >
+              <Copy size={13} />
+              <span>Copy</span>
+            </button>
+            <button
+              type="button"
+              className="terminal-ctx-item"
+              onClick={() => {
+                setContextMenu(null);
+                void terminalRegistry.pasteFromClipboard(paneId);
+                terminalRegistry.focus(paneId);
+              }}
+            >
+              <Clipboard size={13} />
+              <span>Paste</span>
+            </button>
+            <button
+              type="button"
+              className="terminal-ctx-item"
+              onClick={() => {
+                terminalRegistry.selectAll(paneId);
+                setContextMenu(null);
+                terminalRegistry.focus(paneId);
+              }}
+            >
+              <CheckSquare size={13} />
+              <span>Select All</span>
+            </button>
+
+            {contextMenu.block && contextMenu.block.hasExecuted && (
+              <>
+                <div className="ctx-sep" />
+                {contextMenu.block.commandText && (
+                  <button
+                    type="button"
+                    className="terminal-ctx-item"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(contextMenu.block!.commandText!);
+                      setContextMenu(null);
+                    }}
+                  >
+                    <Terminal size={13} />
+                    <span>Copy Block Command</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="terminal-ctx-item"
+                  onClick={() => {
+                    const out = terminalRegistry.getBlockOutputText(paneId, contextMenu.block!.id);
+                    if (out) void navigator.clipboard?.writeText(out);
+                    setContextMenu(null);
+                  }}
+                >
+                  <AlignLeft size={13} />
+                  <span>Copy Block Output</span>
+                </button>
+                {contextMenu.block.commandText && pane?.state === "running" && (
+                  <button
+                    type="button"
+                    className="terminal-ctx-item"
+                    onClick={() => {
+                      terminalRegistry.rerunCommand(paneId, contextMenu.block!.commandText!);
+                      setContextMenu(null);
+                      terminalRegistry.focus(paneId);
+                    }}
+                  >
+                    <RotateCw size={13} />
+                    <span>Rerun Command</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            {blockSnapshot.rails.length > 0 && (
+              <>
+                <div className="ctx-sep" />
+                <button
+                  type="button"
+                  className="terminal-ctx-item"
+                  onClick={() => {
+                    terminalRegistry.jumpPreviousPrompt(paneId);
+                    setContextMenu(null);
+                  }}
+                >
+                  <ArrowUp size={13} />
+                  <span>Previous Prompt</span>
+                </button>
+                <button
+                  type="button"
+                  className="terminal-ctx-item"
+                  onClick={() => {
+                    terminalRegistry.jumpNextPrompt(paneId);
+                    setContextMenu(null);
+                  }}
+                >
+                  <ArrowDown size={13} />
+                  <span>Next Prompt</span>
+                </button>
+              </>
+            )}
+
+            <div className="ctx-sep" />
+            <button
+              type="button"
+              className="terminal-ctx-item"
+              onClick={() => {
+                setSearchOpen(true);
+                setContextMenu(null);
+              }}
+            >
+              <Search size={13} />
+              <span>Find in Terminal...</span>
+            </button>
+            <button
+              type="button"
+              className="terminal-ctx-item"
+              onClick={() => {
+                terminalRegistry.clearScrollback(paneId);
+                setContextMenu(null);
+                terminalRegistry.focus(paneId);
+              }}
+            >
+              <Trash2 size={13} />
+              <span>Clear Scrollback</span>
+            </button>
+
+            <div className="ctx-sep" />
+            <button
+              type="button"
+              className="terminal-ctx-item"
+              onClick={() => {
+                setContextMenu(null);
+                void splitSpecificPane(paneId, "horizontal");
+              }}
+            >
+              <Columns size={13} />
+              <span>Split Right</span>
+            </button>
+            <button
+              type="button"
+              className="terminal-ctx-item"
+              onClick={() => {
+                setContextMenu(null);
+                void splitSpecificPane(paneId, "vertical");
+              }}
+            >
+              <Rows size={13} />
+              <span>Split Down</span>
+            </button>
+          </div>,
+          document.body,
+        )}
 
       {pane?.failureReport && <LaunchFailurePanel paneId={paneId} report={pane.failureReport} />}
 

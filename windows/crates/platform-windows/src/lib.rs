@@ -10,6 +10,8 @@ pub mod env_win32;
 pub mod process_cwd;
 #[cfg(windows)]
 pub mod raii;
+#[cfg(windows)]
+pub mod subprocesses;
 
 #[cfg(windows)]
 pub use conpty::WindowsPtyBackend;
@@ -23,3 +25,5 @@ pub use env_win32::{
 };
 #[cfg(windows)]
 pub use process_cwd::query_process_cwd;
+#[cfg(windows)]
+pub use subprocesses::{query_process_subprocesses, terminate_subprocess_pid};

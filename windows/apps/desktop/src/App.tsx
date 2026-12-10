@@ -40,6 +40,7 @@ export const App: React.FC = () => {
   const toggleTabBroadcast = useAppStore((s) => s.toggleTabBroadcast);
   const dismissFirstRunHint = useAppStore((s) => s.dismissFirstRunHint);
   const syncLiveCwdsAndPersist = useAppStore((s) => s.syncLiveCwdsAndPersist);
+  const syncSubprocesses = useAppStore((s) => s.syncSubprocesses);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
 
   useEffect(() => {
@@ -70,6 +71,10 @@ export const App: React.FC = () => {
       void syncLiveCwdsAndPersist();
     }, 15_000);
 
+    const subprocTimer = window.setInterval(() => {
+      void syncSubprocesses();
+    }, 750);
+
     let unlisten: (() => void) | undefined;
     let closing = false;
     void getCurrentWindow()
@@ -90,9 +95,10 @@ export const App: React.FC = () => {
 
     return () => {
       window.clearInterval(timer);
+      window.clearInterval(subprocTimer);
       if (unlisten) unlisten();
     };
-  }, [syncLiveCwdsAndPersist]);
+  }, [syncLiveCwdsAndPersist, syncSubprocesses]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

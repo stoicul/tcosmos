@@ -941,18 +941,243 @@ button:disabled {
   white-space: nowrap;
 }
 
-.block-action-pill {
+.terminal-context-menu {
+  width: 228px;
+  min-width: 210px;
+}
+
+.terminal-ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 5px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.terminal-ctx-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.terminal-ctx-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.terminal-ctx-item svg {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.subprocess-bubble-column {
   position: absolute;
   right: 14px;
-  z-index: 16;
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  pointer-events: auto;
+}
+
+.subprocess-bubble-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(22, 31, 48, 0.92);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.38);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.subprocess-bubble-chip:hover {
+  transform: scale(1.04);
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.subprocess-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 6px currentColor;
+}
+
+.subprocess-dot.small {
+  width: 5px;
+  height: 5px;
+}
+
+.subprocess-depth-arrow {
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.subprocess-bubble-name {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subprocess-bubble-pid {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  display: none;
+}
+
+.subprocess-bubble-chip:hover .subprocess-bubble-pid {
+  display: inline;
+}
+
+.subprocess-lens-card {
+  position: absolute;
+  right: 14px;
+  z-index: 20;
+  width: min(460px, calc(100% - 28px));
+  height: min(305px, calc(100% - 24px));
+  min-width: 260px;
+  min-height: 185px;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(22, 31, 48, 0.96);
+  border: 1px solid color-mix(in srgb, var(--lens-accent, var(--accent)) 55%, var(--border-strong));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transform-origin: top right;
+  animation: subprocessLensIn 0.2s cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+@keyframes subprocessLensIn {
+  from {
+    opacity: 0;
+    transform: scale(0.25);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.subprocess-lens-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.subprocess-lens-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subprocess-lens-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.subprocess-lens-metrics > span {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px;
+}
+
+.subprocess-switcher-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.subprocess-switcher-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(11, 15, 23, 0.65);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.subprocess-switcher-pill.selected {
+  color: var(--text-primary);
+  font-weight: 600;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.subprocess-lens-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.subprocess-lens-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.subprocess-lens-command {
+  padding: 5px 8px;
   border-radius: 6px;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  background: rgba(11, 15, 23, 0.88);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 11px;
+  max-height: 44px;
+  overflow-y: auto;
+  word-break: break-all;
+  user-select: text;
+}
+
+.subprocess-lens-output {
+  flex: 1;
+  min-height: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(11, 15, 23, 0.92);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-y: auto;
+  user-select: text;
 }
 
 .color-swatch-overlay {

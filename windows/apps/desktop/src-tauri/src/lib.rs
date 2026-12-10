@@ -12,14 +12,14 @@ use launch_planner::{capture_base_environment, LaunchRequest};
 use persistence::StorageManager;
 use serde::{Deserialize, Serialize};
 use session_manager::{CreatedSessionInfo, SessionEvent, SessionManager};
-use shell_adapters::{choose_default_profile, resolve_all_profiles};
+use shell_adapters::{choose_default_profile, remove_pane_history_files, resolve_all_profiles};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent, State, Window, WindowEvent};
 use terminal_core::{
     AppSettings, CloseMode, EnvOverlayOp, EnvironmentBaseMode, PlatformCapabilities, Profile,
-    PtyBackend, RecoveryMode, SessionPolicy, TerminalSize, WorkspacesDocument,
+    PtyBackend, RecoveryMode, SessionPolicy, SubprocessInfo, TerminalSize, WorkspacesDocument,
 };
 
 pub struct AppState {
@@ -103,6 +103,7 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub extra_args: Vec<String>,
     pub recovery_mode: Option<RecoveryMode>,
+    pub pane_id: Option<String>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -237,6 +238,11 @@ fn sessions_create(
     } else {
         None
     };
+    let history_dir = if settings.separate_terminal_history {
+        Some(state.storage.config_dir().to_path_buf())
+    } else {
+        None
+    };
 
     let launch_req = LaunchRequest {
         profile,
@@ -251,6 +257,8 @@ fn sessions_create(
         },
         session_policy: SessionPolicy::default(),
         shell_integration_dir,
+        pane_id: request.pane_id,
+        history_dir,
     };
 
     let owner_window = window.label().to_string();
@@ -328,6 +336,47 @@ fn sessions_snapshot_cwds(
     state
         .session_manager
         .snapshot_window_cwds(window.label())
+}
+
+#[tauri::command]
+fn sessions_snapshot_subprocesses(
+    window: Window,
+    state: State<'_, AppState>,
+) -> std::collections::HashMap<String, Vec<SubprocessInfo>> {
+    state
+        .session_manager
+        .snapshot_window_subprocesses(window.label())
+}
+
+#[tauri::command]
+fn sessions_read_subprocess_output(
+    window: Window,
+    state: State<'_, AppState>,
+    session_id: String,
+    pid: u32,
+) -> Result<Option<String>, String> {
+    state
+        .session_manager
+        .read_subprocess_output_tail(window.label(), &session_id, pid)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn sessions_terminate_subprocess(
+    window: Window,
+    state: State<'_, AppState>,
+    session_id: String,
+    pid: u32,
+) -> Result<(), String> {
+    state
+        .session_manager
+        .terminate_subprocess(window.label(), &session_id, pid)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn history_cleanup_pane(state: State<'_, AppState>, pane_id: String) {
+    remove_pane_history_files(state.storage.config_dir(), &pane_id);
 }
 
 #[tauri::command]
@@ -630,6 +679,10 @@ pub fn run() {
             sessions_ack,
             sessions_close,
             sessions_snapshot_cwds,
+            sessions_snapshot_subprocesses,
+            sessions_read_subprocess_output,
+            sessions_terminate_subprocess,
+            history_cleanup_pane,
             diagnostics_inspect_environment,
             diagnostics_compare_environments,
             diagnostics_doctor,

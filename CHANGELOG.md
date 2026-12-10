@@ -5,10 +5,25 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ## [Unreleased]
 
 ### Windows
-- *(None yet)*
+- Added top-right vertical subprocess bubbles and expandable lens inspector for nested child processes.
+- Added separate command history per terminal pane (PowerShell & Git Bash) with a toggle in Settings.
+- Moved command block copy/rerun actions to a right-click context menu with icons so terminal output is never covered.
 
 ### macOS
 - *(None yet)*
+
+## [macos-v0.3.2] - 2026-12-10
+
+### Added
+- Top-right vertical subprocess bubbles with an expandable lens inspector to view nested subprocess commands, metrics, and live output.
+- Separate command history per terminal pane (Zsh, Bash, and Fish) with automatic cleanup on close and a Settings toggle.
+- Standard macOS Terminal keyboard shortcuts for word/line navigation, deletion, interrupt (`⌘.`), and scrollback scrolling.
+
+### Changed
+- Moved command block Copy Command, Copy Output, and Rerun actions into the right-click context menu with SF Symbol icons.
+
+### Fixed
+- Fixed Snowfall ambient effect so bottom snowdrift piles up during inactivity and melts back down when typing or running commands.
 
 ## [windows-v0.2.3] - 2026-12-09
 

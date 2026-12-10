@@ -7,6 +7,8 @@ public struct LaunchRequest: Sendable {
     public let extraOverlays: [EnvOverlayOp]
     public let recoveryMode: RecoveryMode?
     public let shellIntegrationEnabled: Bool
+    public let paneId: String?
+    public let separateTerminalHistory: Bool
     public let cols: UInt16
     public let rows: UInt16
 
@@ -17,6 +19,8 @@ public struct LaunchRequest: Sendable {
         extraOverlays: [EnvOverlayOp] = [],
         recoveryMode: RecoveryMode? = nil,
         shellIntegrationEnabled: Bool = true,
+        paneId: String? = nil,
+        separateTerminalHistory: Bool = false,
         cols: UInt16 = 80,
         rows: UInt16 = 24
     ) {
@@ -26,6 +30,8 @@ public struct LaunchRequest: Sendable {
         self.extraOverlays = extraOverlays
         self.recoveryMode = recoveryMode
         self.shellIntegrationEnabled = shellIntegrationEnabled
+        self.paneId = paneId
+        self.separateTerminalHistory = separateTerminalHistory
         self.cols = cols
         self.rows = rows
     }
@@ -184,6 +190,21 @@ public enum LaunchPlannerService {
         env["TERM"] = env["TERM"] ?? "xterm-256color"
         env["COLORTERM"] = env["COLORTERM"] ?? "truecolor"
         env["TERM_PROGRAM"] = "tCosmos"
+
+        // Non-intrusive per-terminal history isolation (when enabled and paneId is supplied).
+        if request.separateTerminalHistory,
+           let paneId = request.paneId,
+           !paneId.isEmpty,
+           request.recoveryMode == nil {
+            ShellIntegrationService.applyIsolatedHistory(
+                paneId: paneId,
+                shell: request.profile.shell,
+                environment: &env
+            )
+        } else {
+            env.removeValue(forKey: "TCOSMOS_HISTFILE")
+            env.removeValue(forKey: "TCOSMOS_FISH_HISTORY")
+        }
 
         // Non-intrusive shell integration (never modifies user dotfiles; skipped during recovery).
         if request.shellIntegrationEnabled && request.recoveryMode == nil {

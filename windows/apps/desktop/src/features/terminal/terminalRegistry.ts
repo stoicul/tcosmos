@@ -602,6 +602,47 @@ export interface LiveTerminalEntry {
   blockListeners: Set<(snapshot: CommandBlockSnapshot) => void>;
   blockEmitRaf: number | null;
   linkHoverListeners: Set<(hint: string | null) => void>;
+  ptyPlainOutput: string;
+  ptyBaseOffset: number;
+  commandOutputStartOffset: number;
+  lastCommandExecutedAt: number;
+  subprocessOffsets: Map<number, number>;
+}
+
+const MAX_PLAIN_OUTPUT_CHARS = 65536;
+const KEEP_PLAIN_OUTPUT_CHARS = 49152;
+
+function stripAnsiChunk(raw: string): string {
+  // Strip OSC sequences (\e] ... \a or \e] ... \e\\), CSI sequences (\e[ ... final), and C0 escapes
+  return raw
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
+function appendPlainChunk(entry: LiveTerminalEntry, text: string): void {
+  const clean = stripAnsiChunk(text);
+  if (!clean) return;
+  let next = entry.ptyPlainOutput;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === "\r") {
+      if (clean[i + 1] === "\n") {
+        continue;
+      }
+      const lastNl = next.lastIndexOf("\n");
+      next = lastNl >= 0 ? next.slice(0, lastNl + 1) : "";
+    } else {
+      next += ch;
+    }
+  }
+  if (next.length > MAX_PLAIN_OUTPUT_CHARS) {
+    const drop = next.length - KEEP_PLAIN_OUTPUT_CHARS;
+    next = next.slice(drop);
+    entry.ptyBaseOffset += drop;
+  }
+  entry.ptyPlainOutput = next;
 }
 
 const encoder = new TextEncoder();
@@ -718,6 +759,11 @@ class TerminalRegistry {
       blockListeners: new Set(),
       blockEmitRaf: null,
       linkHoverListeners: new Set(),
+      ptyPlainOutput: "",
+      ptyBaseOffset: 0,
+      commandOutputStartOffset: 0,
+      lastCommandExecutedAt: 0,
+      subprocessOffsets: new Map(),
     };
 
     terminal.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
@@ -952,9 +998,10 @@ class TerminalRegistry {
     if (bytes.length > 4) {
       this.bumpActivity(entry, bytes.length);
     }
+    const decoded = decoder.decode(bytes);
+    appendPlainChunk(entry, decoded);
     if (this.onPortsDetected && bytes.length > 8) {
-      const text = decoder.decode(bytes);
-      const detected = extractListeningPorts(text);
+      const detected = extractListeningPorts(decoded);
       if (detected.length > 0) {
         this.onPortsDetected(paneId, detected);
       }
@@ -1099,6 +1146,8 @@ class TerminalRegistry {
       current.isRunning = true;
       current.hasExecuted = true;
       current.commandText = this.extractBufferCommand(term, current);
+      entry.lastCommandExecutedAt = Date.now();
+      entry.commandOutputStartOffset = entry.ptyBaseOffset + entry.ptyPlainOutput.length;
       this.scheduleBlockSnapshot(entry);
       return;
     }
@@ -1418,6 +1467,105 @@ class TerminalRegistry {
       }
     }
     return out.reverse();
+  }
+
+  syncSubprocessOffsets(paneId: string, pids: number[]): void {
+    const entry = this.entries.get(paneId);
+    if (!entry) return;
+    const active = new Set(pids);
+    for (const key of entry.subprocessOffsets.keys()) {
+      if (!active.has(key)) {
+        entry.subprocessOffsets.delete(key);
+      }
+    }
+    const total = entry.ptyBaseOffset + entry.ptyPlainOutput.length;
+    const recentCmd = Date.now() - entry.lastCommandExecutedAt < 2000;
+    for (const pid of pids) {
+      if (!entry.subprocessOffsets.has(pid)) {
+        entry.subprocessOffsets.set(
+          pid,
+          recentCmd ? Math.max(entry.ptyBaseOffset, entry.commandOutputStartOffset) : total,
+        );
+      }
+    }
+  }
+
+  getSubprocessPtyOutput(paneId: string, pid: number, isPiped: boolean): string {
+    const entry = this.entries.get(paneId);
+    if (!entry) return "";
+    const startOffset =
+      entry.subprocessOffsets.get(pid) ?? entry.ptyBaseOffset + entry.ptyPlainOutput.length;
+    const rel = Math.max(0, startOffset - entry.ptyBaseOffset);
+    let captured = rel < entry.ptyPlainOutput.length ? entry.ptyPlainOutput.slice(rel) : "";
+    captured = captured.replace(/^[\r\n]+|[\r\n]+$/g, "");
+    if (!captured && !isPiped) {
+      captured = this.getTailPreviewLines(paneId, 25).join("\n").trim();
+    }
+    return captured;
+  }
+
+  hasSelection(paneId: string): boolean {
+    const entry = this.entries.get(paneId);
+    return Boolean(entry?.terminal.hasSelection());
+  }
+
+  copySelection(paneId: string): void {
+    const entry = this.entries.get(paneId);
+    const sel = entry?.terminal.getSelection();
+    if (sel) {
+      void navigator.clipboard?.writeText(sel);
+    }
+  }
+
+  selectAll(paneId: string): void {
+    this.entries.get(paneId)?.terminal.selectAll();
+  }
+
+  clearScrollback(paneId: string): void {
+    const entry = this.entries.get(paneId);
+    if (!entry) return;
+    entry.terminal.clear();
+    entry.ptyPlainOutput = "";
+    entry.ptyBaseOffset = 0;
+    entry.commandOutputStartOffset = 0;
+    entry.subprocessOffsets.clear();
+    this.clearBlocks(entry);
+  }
+
+  getBlockAtClientY(
+    paneId: string,
+    clientY: number,
+  ): { id: string; commandText: string | null; hasExecuted: boolean } | null {
+    const entry = this.entries.get(paneId);
+    if (!entry || !entry.container) return null;
+    const term = entry.terminal;
+    if (term.buffer.active.type === "alternate" || term.rows <= 0) return null;
+    const rect = entry.container.getBoundingClientRect();
+    if (rect.height <= 0) return null;
+    const relY = Math.max(0, Math.min(rect.height - 1, clientY - rect.top));
+    const visRow = Math.floor((relY / rect.height) * term.rows);
+    const absRow = term.buffer.active.viewportY + visRow;
+    const bufLast = Math.max(0, term.buffer.active.length - 1);
+
+    for (let i = entry.blocks.length - 1; i >= 0; i--) {
+      const b = entry.blocks[i];
+      if (b.promptMarker.isDisposed || b.promptMarker.line < 0) continue;
+      const start = b.promptMarker.line;
+      const end =
+        b.endMarker && !b.endMarker.isDisposed && b.endMarker.line >= 0
+          ? b.endMarker.line
+          : b.isRunning
+            ? Math.max(start, bufLast)
+            : start;
+      if (absRow >= start && absRow <= end) {
+        return {
+          id: b.id,
+          commandText: b.commandText,
+          hasExecuted: b.hasExecuted,
+        };
+      }
+    }
+    return null;
   }
 
   applySettings(settings: AppSettings): void {

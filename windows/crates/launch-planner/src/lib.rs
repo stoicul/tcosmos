@@ -4,7 +4,7 @@ use environment::{
 use serde::{Deserialize, Serialize};
 use shell_adapters::{
     build_cmd_prompt_value, ensure_shell_integration_scripts, no_profile_arguments,
-    windows_path_to_msys,
+    pane_history_file_path, windows_path_to_msys,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -28,6 +28,10 @@ pub struct LaunchRequest {
     /// Optional app config directory where tCosmos writes lightweight shell integration scripts.
     /// When `Some`, enables non-intrusive OSC 7 / 9;9 / 133 hooks (skipped in diagnostic recovery modes).
     pub shell_integration_dir: Option<PathBuf>,
+    /// Optional pane identifier used to isolate shell history per terminal pane.
+    pub pane_id: Option<String>,
+    /// Optional app config directory under which per-pane history files are stored when enabled.
+    pub history_dir: Option<PathBuf>,
 }
 
 /// Complete, validated launch plan + redacted diagnostic summary.
@@ -149,6 +153,16 @@ pub fn build_launch_plan(req: &LaunchRequest) -> Result<LaunchPlan, LaunchError>
         None | Some(RecoveryMode::RetryOriginal)
     );
     if integration_allowed {
+        if let (Some(ref hist_base), Some(ref pane_id)) = (&req.history_dir, &req.pane_id) {
+            if !pane_id.trim().is_empty() {
+                apply_isolated_history(
+                    req.profile.shell,
+                    hist_base,
+                    pane_id,
+                    &mut final_snapshot,
+                );
+            }
+        }
         if let Some(ref integration_dir) = req.shell_integration_dir {
             apply_shell_integration(
                 req.profile.shell,
@@ -321,6 +335,45 @@ fn resolve_host_cwd(
                 home.display()
             );
             Ok((home, Some(notice)))
+        }
+    }
+}
+
+fn apply_isolated_history(
+    shell: ShellKind,
+    base_dir: &std::path::Path,
+    pane_id: &str,
+    snapshot: &mut EnvironmentSnapshot,
+) {
+    let history_path = pane_history_file_path(base_dir, pane_id, shell);
+    if let Some(parent) = history_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let overlays = match shell {
+        ShellKind::PowerShell51 | ShellKind::PowerShell7 => vec![EnvOverlayOp::Set {
+            name: "TCOSMOS_HISTFILE".to_string(),
+            value: history_path.to_string_lossy().into_owned(),
+        }],
+        ShellKind::GitBash => {
+            let msys = windows_path_to_msys(&history_path);
+            vec![
+                EnvOverlayOp::Set {
+                    name: "TCOSMOS_HISTFILE".to_string(),
+                    value: msys.clone(),
+                },
+                EnvOverlayOp::Set {
+                    name: "HISTFILE".to_string(),
+                    value: msys,
+                },
+            ]
+        }
+        ShellKind::Cmd | ShellKind::Wsl | ShellKind::Custom => Vec::new(),
+    };
+
+    if !overlays.is_empty() {
+        if let Ok(updated) = snapshot.with_overlays(&overlays, EnvSource::ProfileOverride) {
+            *snapshot = updated;
         }
     }
 }

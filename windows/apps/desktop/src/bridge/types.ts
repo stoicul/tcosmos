@@ -384,6 +384,22 @@ export interface AppSettings {
   ambientEffect?: AmbientEffect;
   ambientEffectIntensity?: number;
   shellIntegrationEnabled: boolean;
+  separateTerminalHistory: boolean;
+}
+
+export interface SubprocessInfo {
+  pid: number;
+  ppid: number;
+  parentName?: string | null;
+  depth: number;
+  name: string;
+  cmdline: string;
+  cwd: string;
+  stdoutPath?: string | null;
+  stdoutIsPipe: boolean;
+  startTimeUnixSec: number;
+  residentBytes: number;
+  cpuTimeMs: number;
 }
 
 export interface AvailableRelease {

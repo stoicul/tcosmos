@@ -444,6 +444,18 @@ if (-not $Global:__TCosmosShellIntegrationLoaded) {
     $Global:__TCosmosHasExecutedCommand = $false
     $Global:__TCosmosOriginalPrompt = $function:prompt
 
+    if ($env:TCOSMOS_HISTFILE -and (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue)) {
+        try {
+            $histDir = Split-Path -Parent $env:TCOSMOS_HISTFILE
+            if ($histDir -and -not (Test-Path $histDir)) {
+                New-Item -ItemType Directory -Path $histDir -Force | Out-Null
+            }
+            Set-PSReadLineOption -HistorySavePath $env:TCOSMOS_HISTFILE -HistorySaveStyle SaveIncrementally
+        } catch {
+            # Ignore if PSReadLine is unavailable or constrained
+        }
+    }
+
     if (Get-Command PSConsoleHostReadLine -ErrorAction SilentlyContinue) {
         $Global:__TCosmosOriginalReadLine = $function:PSConsoleHostReadLine
         function Global:PSConsoleHostReadLine {
@@ -509,6 +521,14 @@ else
     [ -r "$HOME/.bashrc" ] && source "$HOME/.bashrc"
 fi
 
+if [ -n "${TCOSMOS_HISTFILE:-}" ]; then
+    export HISTFILE="$TCOSMOS_HISTFILE"
+    mkdir -p "$(dirname "$HISTFILE")" 2>/dev/null || true
+    [ -z "${HISTSIZE:-}" ] || [ "${HISTSIZE:-0}" -lt 5000 ] 2>/dev/null && HISTSIZE=10000
+    [ -z "${HISTFILESIZE:-}" ] || [ "${HISTFILESIZE:-0}" -lt 5000 ] 2>/dev/null && HISTFILESIZE=20000
+    shopt -s histappend 2>/dev/null || true
+fi
+
 if [ -z "${__TCOSMOS_SHELL_INTEGRATION_LOADED:-}" ]; then
     __TCOSMOS_SHELL_INTEGRATION_LOADED=1
     __TCOSMOS_FIRST_PROMPT=1
@@ -519,6 +539,9 @@ if [ -z "${__TCOSMOS_SHELL_INTEGRATION_LOADED:-}" ]; then
             __TCOSMOS_FIRST_PROMPT=0
         else
             printf '\033]133;D;%s\007' "$exit_code"
+        fi
+        if [ -n "${TCOSMOS_HISTFILE:-}" ]; then
+            history -a 2>/dev/null || true
         fi
 
         local win_pwd=""
@@ -561,6 +584,46 @@ pub fn ensure_shell_integration_scripts(
         powershell_script: ps_path,
         bash_script: bash_path,
     })
+}
+
+pub fn sanitize_history_token(pane_id: &str) -> String {
+    let token: String = pane_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if token.is_empty() {
+        "default".to_string()
+    } else {
+        token
+    }
+}
+
+pub fn pane_history_file_path(
+    base_dir: &std::path::Path,
+    pane_id: &str,
+    shell: ShellKind,
+) -> std::path::PathBuf {
+    let dir = base_dir.join("history");
+    let token = sanitize_history_token(pane_id);
+    match shell {
+        ShellKind::PowerShell51 | ShellKind::PowerShell7 => dir.join(format!("{token}.ps_history")),
+        ShellKind::GitBash => dir.join(format!("{token}.bash_history")),
+        ShellKind::Cmd | ShellKind::Wsl | ShellKind::Custom => dir.join(format!("{token}.history")),
+    }
+}
+
+pub fn remove_pane_history_files(base_dir: &std::path::Path, pane_id: &str) {
+    let dir = base_dir.join("history");
+    let token = sanitize_history_token(pane_id);
+    for ext in ["ps_history", "bash_history", "history"] {
+        let _ = std::fs::remove_file(dir.join(format!("{token}.{ext}")));
+    }
 }
 
 fn write_if_changed(path: &std::path::Path, content: &str) -> Result<(), std::io::Error> {

@@ -17,6 +17,7 @@ vi.mock("../features/terminal/terminalRegistry", () => ({
     reset: vi.fn(),
     writeOutput: vi.fn(),
     writeLocalNotice: vi.fn(),
+    syncSubprocessOffsets: vi.fn(),
   },
 }));
 

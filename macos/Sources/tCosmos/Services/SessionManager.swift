@@ -28,18 +28,27 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     @Published public var progress: TerminalProgressState?
     @Published public var listeningPorts: [UInt16] = []
     @Published public var gitStatus: GitRepoStatus?
+    @Published public var subprocesses: [SubprocessInfo] = []
 
     private var masterFD: Int32 = -1
     private let ioQueue = DispatchQueue(label: "dev.tcosmos.pty.io", qos: .userInteractive)
+    private let procInspectQueue = DispatchQueue(label: "dev.tcosmos.pty.proc", qos: .utility)
     private let writeLock = NSLock()
     private var startedAt: Date = Date()
     private var commandStartedAt: Date?
+    private var lastCommandExecutedAt: Date = .distantPast
     private var oscConfirmedCwd: Bool = false
     private var serverListeningHint: Bool = false
     private var decayTimer: Timer?
     private var lastGitCheckAt: Date = .distantPast
     private var lastGitCheckedPath: String = ""
     private var gitInspectTask: Task<Void, Never>?
+    private var isRefreshingSubprocesses: Bool = false
+    private var ptyPlainOutput: String = ""
+    private var ptyBaseOffset: Int = 0
+    private var commandOutputStartOffset: Int = 0
+    private var subprocessOutputOffsets: [pid_t: Int] = [:]
+    private let ptyStripper = AnsiPlainTextStripper()
     private var startupExcerpt = Data()
     private var terminatedByManager = false
 
@@ -190,6 +199,7 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
 
     public func write(data: Data) {
         guard masterFD >= 0, !data.isEmpty else { return }
+        bumpActivity(byteCount: max(data.count, 24))
         let fd = masterFD
         ioQueue.async { [weak self] in
             guard let self else { return }
@@ -281,6 +291,196 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
         if listeningPorts != nextPorts {
             listeningPorts = nextPorts
         }
+        refreshSubprocesses()
+    }
+
+    public func refreshSubprocesses() {
+        guard state == .running, pid > 0 else {
+            if !subprocesses.isEmpty { subprocesses = [] }
+            subprocessOutputOffsets.removeAll()
+            return
+        }
+        guard !isRefreshingSubprocesses else { return }
+        isRefreshingSubprocesses = true
+        let fd = masterFD
+        let shellPid = pid
+
+        procInspectQueue.async { [weak self] in
+            let maxItems = Int(TCOSMOS_MAX_SUBPROCESSES)
+            var rawItems = [tcosmos_subprocess_info](
+                repeating: tcosmos_subprocess_info(),
+                count: maxItems
+            )
+            var count: Int = 0
+            let rc = rawItems.withUnsafeMutableBufferPointer { buf in
+                tcosmos_pty_subprocesses(fd, shellPid, buf.baseAddress, maxItems, &count)
+            }
+            let allDescendants: [SubprocessInfo] = rc == 0
+                ? rawItems.prefix(count).map { Self.convertSubprocess($0, parentName: nil) }
+                : []
+            let namesByPid: [pid_t: String] = Dictionary(
+                allDescendants.map { ($0.pid, $0.displayName) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            // Ignore the shell (depth 0) and the main command process (depth 1);
+            // show only nested subprocesses triggered by the running command (depth >= 2).
+            let collected: [SubprocessInfo] = allDescendants
+                .filter { $0.depth >= 2 }
+                .map { proc in
+                    Self.withParentName(proc, parentName: namesByPid[proc.ppid])
+                }
+                .sorted { ($0.depth, $0.startTimeSec, $0.pid) < ($1.depth, $1.startTimeSec, $1.pid) }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRefreshingSubprocesses = false
+                guard self.state == .running, self.pid == shellPid else { return }
+
+                let now = Date()
+                let totalChars = self.ptyBaseOffset + self.ptyPlainOutput.count
+                let recentlyStartedCommand = now.timeIntervalSince(self.lastCommandExecutedAt) < 2.0
+                let activePids = Set(collected.map(\.pid))
+                self.subprocessOutputOffsets = self.subprocessOutputOffsets.filter { activePids.contains($0.key) }
+
+                for proc in collected where self.subprocessOutputOffsets[proc.pid] == nil {
+                    if recentlyStartedCommand {
+                        self.subprocessOutputOffsets[proc.pid] = max(self.ptyBaseOffset, self.commandOutputStartOffset)
+                    } else {
+                        self.subprocessOutputOffsets[proc.pid] = totalChars
+                    }
+                }
+
+                if self.subprocesses != collected {
+                    self.subprocesses = collected
+                }
+            }
+        }
+    }
+
+    public func subprocessOutputSnapshot(for process: SubprocessInfo) async -> SubprocessOutputSnapshot {
+        if let redirectedPath = process.redirectedOutputPath {
+            let text = await Task.detached(priority: .utility) {
+                Self.readTailText(atPath: redirectedPath, maxBytes: 16384)
+            }.value
+            return SubprocessOutputSnapshot(
+                source: .redirectedFile(path: redirectedPath),
+                text: text
+            )
+        }
+
+        let startOffset = subprocessOutputOffsets[process.pid] ?? (ptyBaseOffset + ptyPlainOutput.count)
+        let relative = max(0, startOffset - ptyBaseOffset)
+        var captured = relative < ptyPlainOutput.count
+            ? String(ptyPlainOutput.dropFirst(relative))
+            : ""
+        captured = captured.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+
+        if process.isOutputPipedToParent {
+            return SubprocessOutputSnapshot(
+                source: .pipedToParent(parentLabel: process.parentDisplayLabel),
+                text: captured
+            )
+        }
+
+        if captured.isEmpty {
+            let tail = buffer.tailPreviewLines(maxLines: 25).joined(separator: "\n")
+            captured = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return SubprocessOutputSnapshot(source: .sharedPtyStream, text: captured)
+    }
+
+    public func terminateSubprocess(_ targetPid: pid_t, force: Bool = false) {
+        guard targetPid > 0, targetPid != pid else { return }
+        _ = Darwin.kill(targetPid, force ? SIGKILL : SIGTERM)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.refreshSubprocesses()
+        }
+    }
+
+    private nonisolated static func convertSubprocess(
+        _ raw: tcosmos_subprocess_info,
+        parentName: String?
+    ) -> SubprocessInfo {
+        let name = cString(from: raw.name)
+        let cmdline = cString(from: raw.cmdline)
+        let cwd = cString(from: raw.cwd)
+        let stdoutStr = cString(from: raw.stdout_path)
+        let stderrStr = cString(from: raw.stderr_path)
+
+        let portLimit = min(Int(raw.port_count), Int(TCOSMOS_MAX_SUBPROC_PORTS))
+        let ports: [UInt16] = withUnsafeBytes(of: raw.ports) { ptr in
+            let typed = ptr.bindMemory(to: UInt16.self)
+            return Array(typed.prefix(portLimit))
+        }
+
+        return SubprocessInfo(
+            pid: raw.pid,
+            ppid: raw.ppid,
+            parentName: parentName,
+            depth: Int(raw.depth),
+            name: name,
+            cmdline: cmdline,
+            cwd: cwd,
+            stdoutPath: stdoutStr.isEmpty ? nil : stdoutStr,
+            stderrPath: stderrStr.isEmpty ? nil : stderrStr,
+            stdoutIsPipe: raw.stdout_is_pipe != 0,
+            stderrIsPipe: raw.stderr_is_pipe != 0,
+            listeningPorts: ports,
+            isForeground: raw.is_foreground != 0,
+            stateCode: raw.state,
+            startTimeSec: raw.start_time_sec,
+            residentBytes: raw.resident_bytes,
+            cpuTimeNs: raw.cpu_time_ns
+        )
+    }
+
+    private nonisolated static func withParentName(_ proc: SubprocessInfo, parentName: String?) -> SubprocessInfo {
+        SubprocessInfo(
+            pid: proc.pid,
+            ppid: proc.ppid,
+            parentName: parentName,
+            depth: proc.depth,
+            name: proc.name,
+            cmdline: proc.cmdline,
+            cwd: proc.cwd,
+            stdoutPath: proc.stdoutPath,
+            stderrPath: proc.stderrPath,
+            stdoutIsPipe: proc.stdoutIsPipe,
+            stderrIsPipe: proc.stderrIsPipe,
+            listeningPorts: proc.listeningPorts,
+            isForeground: proc.isForeground,
+            stateCode: proc.stateCode,
+            startTimeSec: proc.startTimeSec,
+            residentBytes: proc.residentBytes,
+            cpuTimeNs: proc.cpuTimeNs
+        )
+    }
+
+    private nonisolated static func cString<T>(from tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { rawBuf in
+            let bytes = rawBuf.bindMemory(to: CChar.self)
+            guard let base = bytes.baseAddress else { return "" }
+            return String(cString: base)
+        }
+    }
+
+    private nonisolated static func readTailText(atPath path: String, maxBytes: Int) -> String {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            return ""
+        }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        if fileSize == 0 { return "" }
+        let start = fileSize > UInt64(maxBytes) ? fileSize - UInt64(maxBytes) : 0
+        try? handle.seek(toOffset: start)
+        let data = (try? handle.readToEnd()) ?? Data()
+        let stripper = AnsiPlainTextStripper()
+        var out = ""
+        stripper.append(data, into: &out)
+        if start > 0, let firstNewline = out.firstIndex(of: "\n") {
+            out = String(out[out.index(after: firstNewline)...])
+        }
+        return out.trimmingCharacters(in: .newlines)
     }
 
     public func refreshGitStatus(force: Bool = false) {
@@ -314,6 +514,10 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
         }
 
         guard byteCount > 4 else { return }
+        bumpActivity(byteCount: byteCount)
+    }
+
+    private func bumpActivity(byteCount: Int) {
         let impulse = min(1.0, log10(Double(byteCount) + 1.0) / 3.8)
         let next = min(1.0, max(activityLevel * 0.65 + impulse * 0.55, impulse))
         if abs(next - activityLevel) > 0.01 {
@@ -369,6 +573,7 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                         }
                         self.parser.feed(chunk, into: self.buffer)
                         self.bufferRevision = self.buffer.revision
+                        self.appendPlainPtyOutput(chunk)
                         self.recordOutputActivity(byteCount: chunk.count, chunk: chunk)
                         self.onOutputReceived?()
                         self.onSessionUpdate?()
@@ -442,6 +647,8 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                     self.foregroundProcessSummary = nil
                     self.progress = nil
                     self.listeningPorts = []
+                    self.subprocesses = []
+                    self.subprocessOutputOffsets.removeAll()
                     self.gitStatus = nil
                     self.gitInspectTask?.cancel()
                     self.decayTimer?.invalidate()
@@ -485,7 +692,12 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
         case .commandExecuted:
             commandRunning = true
             commandStartedAt = Date()
+            lastCommandExecutedAt = Date()
+            commandOutputStartOffset = ptyBaseOffset + ptyPlainOutput.count
             refreshForegroundProcess()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.refreshSubprocesses()
+            }
         case .commandFinished(let code):
             commandRunning = false
             serverListeningHint = false
@@ -499,8 +711,125 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
             commandStartedAt = nil
             refreshForegroundProcess()
             refreshGitStatus(force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.refreshSubprocesses()
+            }
         case .progressChanged(let state):
             progress = (state.kind == .hidden) ? nil : state
         }
+    }
+
+    private func appendPlainPtyOutput(_ chunk: Data) {
+        ptyStripper.append(chunk, into: &ptyPlainOutput)
+        let maxChars = 65536
+        let keepChars = 49152
+        if ptyPlainOutput.count > maxChars {
+            let dropCount = ptyPlainOutput.count - keepChars
+            ptyPlainOutput.removeFirst(dropCount)
+            ptyBaseOffset += dropCount
+        }
+    }
+}
+
+private final class AnsiPlainTextStripper {
+    private enum State {
+        case ground
+        case escape
+        case csi
+        case osc
+        case oscEscape
+        case escapeIntermediate
+    }
+
+    private var state: State = .ground
+    private var utf8Buffer: [UInt8] = []
+    private var pendingCarriageReturn = false
+
+    func append(_ data: Data, into output: inout String) {
+        for byte in data {
+            processByte(byte, into: &output)
+        }
+    }
+
+    private func processByte(_ byte: UInt8, into output: inout String) {
+        switch state {
+        case .ground:
+            if byte == 0x1B {
+                flushUtf8(into: &output)
+                state = .escape
+            } else if byte == 0x0A { // LF
+                flushUtf8(into: &output)
+                pendingCarriageReturn = false
+                output.append("\n")
+            } else if byte == 0x0D { // CR
+                flushUtf8(into: &output)
+                pendingCarriageReturn = true
+            } else if byte == 0x09 { // TAB
+                flushUtf8(into: &output)
+                prepareForPrintable(into: &output)
+                output.append("\t")
+            } else if byte == 0x08 || byte == 0x7F { // BS / DEL
+                flushUtf8(into: &output)
+                if let last = output.last, last != "\n" {
+                    output.removeLast()
+                }
+            } else if byte < 0x20 {
+                flushUtf8(into: &output)
+            } else if byte < 0x80 {
+                flushUtf8(into: &output)
+                prepareForPrintable(into: &output)
+                output.append(Character(UnicodeScalar(byte)))
+            } else {
+                utf8Buffer.append(byte)
+                if let decoded = String(bytes: utf8Buffer, encoding: .utf8) {
+                    prepareForPrintable(into: &output)
+                    output.append(decoded)
+                    utf8Buffer.removeAll(keepingCapacity: true)
+                } else if utf8Buffer.count >= 4 {
+                    utf8Buffer.removeAll(keepingCapacity: true)
+                }
+            }
+        case .escape:
+            switch byte {
+            case 0x5B: state = .csi // '['
+            case 0x5D: state = .osc // ']'
+            case 0x28, 0x29, 0x2A, 0x2B: state = .escapeIntermediate
+            default: state = .ground
+            }
+        case .escapeIntermediate:
+            state = .ground
+        case .csi:
+            if byte >= 0x40 && byte <= 0x7E {
+                state = .ground
+            }
+        case .osc:
+            if byte == 0x07 {
+                state = .ground
+            } else if byte == 0x1B {
+                state = .oscEscape
+            }
+        case .oscEscape:
+            state = (byte == 0x5C) ? .ground : .osc
+        }
+    }
+
+    private func prepareForPrintable(into output: inout String) {
+        if pendingCarriageReturn {
+            pendingCarriageReturn = false
+            if let lastNewline = output.lastIndex(of: "\n") {
+                output.removeSubrange(output.index(after: lastNewline)..<output.endIndex)
+            } else {
+                output.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    private func flushUtf8(into output: inout String) {
+        guard !utf8Buffer.isEmpty else { return }
+        if let decoded = String(bytes: utf8Buffer, encoding: .utf8) {
+            prepareForPrintable(into: &output)
+            output.append(decoded)
+        }
+        utf8Buffer.removeAll(keepingCapacity: true)
     }
 }

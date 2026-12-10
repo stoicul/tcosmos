@@ -13,6 +13,7 @@ import type {
   SessionState,
   ShellKind,
   SplitDirection,
+  SubprocessInfo,
   UpdateStatus,
   Workspace,
   WorkspacesDocument,
@@ -80,6 +81,7 @@ export interface PaneRuntime {
   lastCommandDurationMs?: number | null;
   progress?: TerminalProgressState | null;
   listeningPorts?: number[];
+  subprocesses?: SubprocessInfo[];
 }
 
 interface AppStoreState {
@@ -158,6 +160,7 @@ interface AppStoreState {
   dismissFirstRunHint: () => void;
   persistWorkspaces: () => Promise<void>;
   syncLiveCwdsAndPersist: () => Promise<void>;
+  syncSubprocesses: () => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -181,6 +184,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   ambientEffect: "none",
   ambientEffectIntensity: 0.55,
   shellIntegrationEnabled: true,
+  separateTerminalHistory: true,
 };
 
 function makeTabId(): string {
@@ -438,6 +442,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             await ipc.sessionsClose(rt.sessionId, "graceful");
           }
           terminalRegistry.dispose(pid);
+          void ipc.historyCleanupPane(pid);
         }
       }
     }
@@ -649,6 +654,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         await ipc.sessionsClose(rt.sessionId, force ? "force" : "graceful");
       }
       terminalRegistry.dispose(pid);
+      void ipc.historyCleanupPane(pid);
     }
 
     const idx = ws.tabs.findIndex((t) => t.tabId === tabId);
@@ -872,6 +878,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       await ipc.sessionsClose(rt.sessionId, force ? "force" : "graceful");
     }
     terminalRegistry.dispose(paneId);
+    void ipc.historyCleanupPane(paneId);
 
     const nextTree = closePane(ownerTab.layout, paneId);
     if (!nextTree) {
@@ -1223,6 +1230,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         cwd: opts.cwd ?? leaf?.cwd ?? null,
         envMode: opts.envMode ?? null,
         recoveryMode: opts.recoveryMode ?? null,
+        paneId,
         cols: opts.cols ?? 120,
         rows: opts.rows ?? 30,
       },
@@ -1396,6 +1404,56 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
   },
 
+  async syncSubprocesses() {
+    const s = get();
+    const hasRunning = Object.values(s.panes).some(
+      (p) => Boolean(p.sessionId) && p.state === "running",
+    );
+    if (!hasRunning) return;
+    try {
+      const snapshot = await ipc.sessionsSnapshotSubprocesses();
+      const latest = get();
+      let changed = false;
+      const nextPanes = { ...latest.panes };
+
+      for (const [paneId, pane] of Object.entries(latest.panes)) {
+        if (!pane.sessionId) continue;
+        const nextSubs = pane.state === "running" ? (snapshot[pane.sessionId] ?? []) : [];
+        const prevSubs = pane.subprocesses ?? [];
+        const same =
+          prevSubs.length === nextSubs.length &&
+          prevSubs.every((a, i) => {
+            const b = nextSubs[i];
+            return (
+              a.pid === b.pid &&
+              a.ppid === b.ppid &&
+              a.depth === b.depth &&
+              a.cmdline === b.cmdline &&
+              a.cwd === b.cwd &&
+              a.stdoutPath === b.stdoutPath &&
+              a.stdoutIsPipe === b.stdoutIsPipe &&
+              a.residentBytes === b.residentBytes &&
+              a.cpuTimeMs === b.cpuTimeMs
+            );
+          });
+        if (!same) {
+          changed = true;
+          nextPanes[paneId] = { ...pane, subprocesses: nextSubs };
+          terminalRegistry.syncSubprocessOffsets(
+            paneId,
+            nextSubs.map((sub) => sub.pid),
+          );
+        }
+      }
+
+      if (changed) {
+        set({ panes: nextPanes });
+      }
+    } catch {
+      // Best-effort polling; ignore transient IPC errors
+    }
+  },
+
   async checkForUpdates(manual = false) {
     const current = get().updateStatus;
     if (
@@ -1528,7 +1586,16 @@ function handleSessionEvent(
         return {
           panes: {
             ...s.panes,
-            [paneId]: { ...cur, state: "exited", exitCode: code, progress: null, listeningPorts: [] },
+            [paneId]: {
+              ...cur,
+              state: "exited",
+              exitCode: code,
+              commandRunning: false,
+              commandStartedAt: null,
+              progress: null,
+              listeningPorts: [],
+              subprocesses: [],
+            },
           },
         };
       });

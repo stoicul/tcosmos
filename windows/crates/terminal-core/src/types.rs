@@ -473,6 +473,27 @@ fn default_shell_integration_enabled() -> bool {
     true
 }
 
+fn default_separate_terminal_history() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubprocessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub parent_name: Option<String>,
+    pub depth: u32,
+    pub name: String,
+    pub cmdline: String,
+    pub cwd: String,
+    pub stdout_path: Option<String>,
+    pub stdout_is_pipe: bool,
+    pub start_time_unix_sec: u64,
+    pub resident_bytes: u64,
+    pub cpu_time_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -499,6 +520,8 @@ pub struct AppSettings {
     pub backdrop_effect: String, // "none" | "acrylic" | "mica" | "tabbed"
     #[serde(default = "default_shell_integration_enabled")]
     pub shell_integration_enabled: bool,
+    #[serde(default = "default_separate_terminal_history")]
+    pub separate_terminal_history: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -524,6 +547,7 @@ impl Default for AppSettings {
             translucent_chrome: true,
             backdrop_effect: "none".to_string(),
             shell_integration_enabled: true,
+            separate_terminal_history: true,
             extra: BTreeMap::new(),
         }
     }

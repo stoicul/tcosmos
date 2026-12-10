@@ -34,7 +34,8 @@ public struct AmbientEffectOverlay: View {
 }
 
 public enum SnowDriftModel {
-    /// Advances normalized snowdrift accumulation (`0.0...1.0`) based on terminal activity.
+    /// Advances normalized snowdrift accumulation (`0.0...1.0`), growing while idle
+    /// and melting back down during typing, output bursts, or running commands.
     public static func stepAccumulation(
         current: Double,
         activityLevel: Double,
@@ -44,11 +45,11 @@ public enum SnowDriftModel {
         let clampedDt = min(0.25, max(0.0, dt))
         let drive = min(1.0, max(activityLevel, isCommandRunning ? 0.35 : 0.0))
         if drive > 0.03 {
-            let growthRate = 0.10 + 0.38 * drive
-            return min(1.0, current + clampedDt * growthRate)
-        } else {
-            let meltRate = 0.035
+            let meltRate = 0.14 + 0.45 * drive
             return max(0.0, current - clampedDt * meltRate)
+        } else {
+            let idleGrowthRate = 0.055
+            return min(1.0, current + clampedDt * idleGrowthRate)
         }
     }
 }

@@ -7,7 +7,7 @@ use launch_planner::{build_launch_plan, LaunchRequest};
 use serde::{Deserialize, Serialize};
 use shell_adapters::{build_recovery_suggestions, OscMetadataEvent, OscMetadataParser};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use terminal_core::{
     CloseMode, CwdConfidence, CwdSource, CwdState, DirectoryRef, EnvironmentBaseMode, ExitStatus,
     JobCleanupCapability, LaunchError, LaunchStage, Profile, PtyBackend, PtySession, SessionError,
-    SessionState, ShellKind, TerminalSize,
+    SessionState, ShellKind, SubprocessInfo, TerminalSize,
 };
 
 /// Bounded output pipeline tuning constants (Section 6.3).
@@ -661,6 +661,101 @@ impl SessionManager {
             }
         }
         out
+    }
+
+    /// Snapshot active nested subprocesses (`depth >= 2`) for all running sessions owned by a window.
+    pub fn snapshot_window_subprocesses(
+        &self,
+        owner_window: &str,
+    ) -> HashMap<String, Vec<SubprocessInfo>> {
+        let active: Vec<(String, Arc<ManagedSession>)> = {
+            let map = match self.sessions.lock() {
+                Ok(m) => m,
+                Err(_) => return HashMap::new(),
+            };
+            map.iter()
+                .filter(|(_, s)| {
+                    s.owner_window == owner_window
+                        && !s.state.lock().map(|st| st.is_terminal()).unwrap_or(true)
+                })
+                .map(|(id, s)| (id.clone(), Arc::clone(s)))
+                .collect()
+        };
+
+        let mut out = HashMap::new();
+        for (id, session) in active {
+            if session.shell == ShellKind::Wsl {
+                continue;
+            }
+            out.insert(id, session.pty.query_subprocesses());
+        }
+        out
+    }
+
+    /// Read the tail of a redirected stdout file for an active subprocess of an authorized session.
+    pub fn read_subprocess_output_tail(
+        &self,
+        owner_window: &str,
+        session_id: &str,
+        target_pid: u32,
+    ) -> Result<Option<String>, SessionError> {
+        let session = self.get_authorized_session(owner_window, session_id)?;
+        let subs = session.pty.query_subprocesses();
+        let Some(sub) = subs.into_iter().find(|s| s.pid == target_pid) else {
+            return Ok(None);
+        };
+        let Some(path) = sub.stdout_path else {
+            return Ok(None);
+        };
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return Ok(Some(String::new()));
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len == 0 {
+            return Ok(Some(String::new()));
+        }
+        let max_bytes: u64 = 16 * 1024;
+        let start = len.saturating_sub(max_bytes);
+        let _ = file.seek(SeekFrom::Start(start));
+        let mut buf = Vec::new();
+        let _ = file.read_to_end(&mut buf);
+        let mut text = strip_ansi_simple(&String::from_utf8_lossy(&buf));
+        if start > 0 {
+            if let Some(idx) = text.find('\n') {
+                text = text[idx + 1..].to_string();
+            }
+        }
+        Ok(Some(text.trim_end().to_string()))
+    }
+
+    /// Terminate an active subprocess (`depth >= 2`) belonging to an authorized session.
+    pub fn terminate_subprocess(
+        &self,
+        owner_window: &str,
+        session_id: &str,
+        target_pid: u32,
+    ) -> Result<(), SessionError> {
+        let session = self.get_authorized_session(owner_window, session_id)?;
+        let shell_pid = session.pty.metadata().pid;
+        #[cfg(windows)]
+        {
+            platform_windows::terminate_subprocess_pid(shell_pid, target_pid).map_err(|msg| {
+                SessionError::Native {
+                    operation: "terminate_subprocess".into(),
+                    message: msg,
+                    info: None,
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (shell_pid, target_pid);
+            Err(SessionError::Native {
+                operation: "terminate_subprocess".into(),
+                message: "Subprocess termination is only supported on Windows".into(),
+                info: None,
+            })
+        }
     }
 
     /// Close all sessions owned by a window (e.g. on window destruction or app shutdown).

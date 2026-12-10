@@ -693,6 +693,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var showSidebar: Bool
     public var showShellSyntaxHints: Bool
     public var shellIntegrationEnabled: Bool
+    public var separateTerminalHistory: Bool
     public var showTabActivityIndicators: Bool
     public var showMenuBarItem: Bool
     public var backdropEffect: BackdropEffect
@@ -722,6 +723,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         showSidebar: Bool = true,
         showShellSyntaxHints: Bool = false,
         shellIntegrationEnabled: Bool = true,
+        separateTerminalHistory: Bool = true,
         showTabActivityIndicators: Bool = true,
         showMenuBarItem: Bool = true,
         backdropEffect: BackdropEffect = .underWindow,
@@ -746,6 +748,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.showSidebar = showSidebar
         self.showShellSyntaxHints = showShellSyntaxHints
         self.shellIntegrationEnabled = shellIntegrationEnabled
+        self.separateTerminalHistory = separateTerminalHistory
         self.showTabActivityIndicators = showTabActivityIndicators
         self.showMenuBarItem = showMenuBarItem
         self.backdropEffect = backdropEffect
@@ -759,7 +762,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, themeId, fontFamily, fontSize, lineHeight, scrollbackLines
         case cursorStyle, cursorBlink, copyOnSelect, confirmMultilinePaste, optionAsMeta
-        case restoreWorkspaceOnStart, showSidebar, showShellSyntaxHints, shellIntegrationEnabled
+        case restoreWorkspaceOnStart, showSidebar, showShellSyntaxHints, shellIntegrationEnabled, separateTerminalHistory
         case showTabActivityIndicators, showMenuBarItem, backdropEffect, translucentWindow, translucentChrome
         case terminalOpacity, ambientEffect, ambientEffectIntensity, defaultClosePolicy
     }
@@ -781,6 +784,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         showSidebar = try c.decodeIfPresent(Bool.self, forKey: .showSidebar) ?? true
         showShellSyntaxHints = try c.decodeIfPresent(Bool.self, forKey: .showShellSyntaxHints) ?? false
         shellIntegrationEnabled = try c.decodeIfPresent(Bool.self, forKey: .shellIntegrationEnabled) ?? true
+        separateTerminalHistory = try c.decodeIfPresent(Bool.self, forKey: .separateTerminalHistory) ?? true
         showTabActivityIndicators = try c.decodeIfPresent(Bool.self, forKey: .showTabActivityIndicators) ?? true
         showMenuBarItem = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarItem) ?? true
         if let effect = try c.decodeIfPresent(BackdropEffect.self, forKey: .backdropEffect) {
@@ -814,6 +818,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(showSidebar, forKey: .showSidebar)
         try c.encode(showShellSyntaxHints, forKey: .showShellSyntaxHints)
         try c.encode(shellIntegrationEnabled, forKey: .shellIntegrationEnabled)
+        try c.encode(separateTerminalHistory, forKey: .separateTerminalHistory)
         try c.encode(showTabActivityIndicators, forKey: .showTabActivityIndicators)
         try c.encode(showMenuBarItem, forKey: .showMenuBarItem)
         try c.encode(backdropEffect, forKey: .backdropEffect)
@@ -891,5 +896,122 @@ public struct TerminalProgressState: Equatable, Sendable {
                 }
                 return (lhs.percent ?? 0) < (rhs.percent ?? 0)
             }
+    }
+}
+
+// MARK: - Subprocess Inspection
+
+public struct SubprocessInfo: Identifiable, Equatable, Sendable {
+    public let pid: pid_t
+    public let ppid: pid_t
+    public let parentName: String?
+    public let depth: Int
+    public let name: String
+    public let cmdline: String
+    public let cwd: String
+    public let stdoutPath: String?
+    public let stderrPath: String?
+    public let stdoutIsPipe: Bool
+    public let stderrIsPipe: Bool
+    public let listeningPorts: [UInt16]
+    public let isForeground: Bool
+    public let stateCode: UInt8
+    public let startTimeSec: UInt64
+    public let residentBytes: UInt64
+    public let cpuTimeNs: UInt64
+
+    public var id: pid_t { pid }
+
+    public var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let firstToken = cmdline.split(separator: " ").first.map(String.init) ?? ""
+        if !firstToken.isEmpty {
+            return URL(fileURLWithPath: firstToken).lastPathComponent
+        }
+        return "pid \(pid)"
+    }
+
+    public var displayCommand: String {
+        let trimmed = cmdline.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? displayName : trimmed
+    }
+
+    public var redirectedOutputPath: String? {
+        stdoutPath ?? stderrPath
+    }
+
+    public var isOutputPipedToParent: Bool {
+        redirectedOutputPath == nil && (stdoutIsPipe || stderrIsPipe)
+    }
+
+    public var parentDisplayLabel: String {
+        if let parentName, !parentName.isEmpty {
+            return "\(parentName) (\(ppid))"
+        }
+        return "PID \(ppid)"
+    }
+
+    public var stateLabel: String {
+        if stateCode == 4 { return "Stopped" }
+        return isForeground ? "Foreground" : "Background"
+    }
+
+    public var formattedMemory: String {
+        guard residentBytes > 0 else { return "—" }
+        let mb = Double(residentBytes) / (1024.0 * 1024.0)
+        if mb >= 1024.0 {
+            return String(format: "%.1f GB", mb / 1024.0)
+        }
+        if mb >= 10.0 {
+            return String(format: "%.0f MB", mb)
+        }
+        return String(format: "%.1f MB", mb)
+    }
+
+    public var formattedCpuTime: String {
+        let sec = Double(cpuTimeNs) / 1_000_000_000.0
+        if sec < 0.05 { return "0.0s" }
+        if sec < 60.0 { return String(format: "%.1fs", sec) }
+        let mins = Int(sec) / 60
+        let rem = Int(sec) % 60
+        return "\(mins)m \(rem)s"
+    }
+
+    public func uptimeDescription(at now: Date = Date()) -> String {
+        guard startTimeSec > 0 else { return "—" }
+        let elapsed = max(0, Int(now.timeIntervalSince1970) - Int(startTimeSec))
+        if elapsed < 60 { return "\(elapsed)s" }
+        if elapsed < 3600 { return "\(elapsed / 60)m \(elapsed % 60)s" }
+        return "\(elapsed / 3600)h \((elapsed % 3600) / 60)m"
+    }
+}
+
+public struct SubprocessOutputSnapshot: Equatable, Sendable {
+    public enum SourceKind: Equatable, Sendable {
+        case redirectedFile(path: String)
+        case pipedToParent(parentLabel: String)
+        case sharedPtyStream
+    }
+
+    public let source: SourceKind
+    public let text: String
+    public let updatedAt: Date
+
+    public init(source: SourceKind, text: String, updatedAt: Date = Date()) {
+        self.source = source
+        self.text = text
+        self.updatedAt = updatedAt
+    }
+
+    public var sourceBadge: String {
+        switch source {
+        case .redirectedFile(let path):
+            return "File: \(URL(fileURLWithPath: path).lastPathComponent)"
+        case .pipedToParent(let parentLabel):
+            return "Piped → \(parentLabel)"
+        case .sharedPtyStream:
+            return "Shared PTY stream"
+        }
     }
 }

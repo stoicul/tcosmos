@@ -368,24 +368,135 @@ final class tCosmosTests: XCTestCase {
 
     func testSnowDriftAccumulationAndCap() {
         var accum = 0.0
-        for _ in 0..<60 {
+        for _ in 0..<250 {
             accum = SnowDriftModel.stepAccumulation(
                 current: accum,
-                activityLevel: 0.9,
-                isCommandRunning: true,
+                activityLevel: 0.0,
+                isCommandRunning: false,
                 dt: 0.1
             )
         }
         XCTAssertEqual(accum, 1.0, accuracy: 0.0001)
 
-        // When idle, snowdrift melts gradually without dropping below zero
-        let afterIdle = SnowDriftModel.stepAccumulation(
+        // When active (typing, output, or running command), piled snow melts down without dropping below zero
+        let afterActivity = SnowDriftModel.stepAccumulation(
             current: accum,
-            activityLevel: 0.0,
-            isCommandRunning: false,
+            activityLevel: 0.9,
+            isCommandRunning: true,
             dt: 0.2
         )
-        XCTAssertLessThan(afterIdle, 1.0)
-        XCTAssertGreaterThan(afterIdle, 0.9)
+        XCTAssertLessThan(afterActivity, 1.0)
+        XCTAssertGreaterThan(afterActivity, 0.8)
+    }
+
+    func testSeparateTerminalHistoryLaunchPlansAndSettings() throws {
+        let defaults = AppSettings()
+        XCTAssertTrue(defaults.separateTerminalHistory)
+
+        var custom = AppSettings()
+        custom.separateTerminalHistory = false
+        let encoded = try JSONEncoder().encode(custom)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: encoded)
+        XCTAssertFalse(decoded.separateTerminalHistory)
+
+        let zshProfile = ShellProfile(
+            id: "test.zsh",
+            name: "Zsh",
+            shell: .zsh,
+            executablePath: "/bin/zsh",
+            args: ["-l"]
+        )
+        let planA = try LaunchPlannerService.buildPlan(
+            request: LaunchRequest(
+                profile: zshProfile,
+                paneId: "pane-alpha",
+                separateTerminalHistory: true
+            )
+        )
+        let planB = try LaunchPlannerService.buildPlan(
+            request: LaunchRequest(
+                profile: zshProfile,
+                paneId: "pane-beta",
+                separateTerminalHistory: true
+            )
+        )
+        let planShared = try LaunchPlannerService.buildPlan(
+            request: LaunchRequest(
+                profile: zshProfile,
+                paneId: "pane-alpha",
+                separateTerminalHistory: false
+            )
+        )
+
+        XCTAssertNotNil(planA.environment["TCOSMOS_HISTFILE"])
+        XCTAssertNotNil(planB.environment["TCOSMOS_HISTFILE"])
+        XCTAssertNotEqual(planA.environment["TCOSMOS_HISTFILE"], planB.environment["TCOSMOS_HISTFILE"])
+        XCTAssertEqual(planA.environment["HISTFILE"], planA.environment["TCOSMOS_HISTFILE"])
+        XCTAssertNil(planShared.environment["TCOSMOS_HISTFILE"])
+    }
+
+    func testMacTerminalNavigationAndEditingShortcuts() {
+        // Option word navigation & deletion
+        XCTAssertEqual(
+            TerminalKeyTranslator.translateSpecialKey(keyCode: 123, modifiers: .option, appCursor: false),
+            "\u{1B}b"
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.translateSpecialKey(keyCode: 124, modifiers: .option, appCursor: false),
+            "\u{1B}f"
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.translateSpecialKey(keyCode: 51, modifiers: .option, appCursor: false),
+            "\u{1B}\u{7F}"
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.translateSpecialKey(keyCode: 117, modifiers: .option, appCursor: false),
+            "\u{1B}d"
+        )
+
+        // Command line navigation, line deletion, and interrupt
+        XCTAssertEqual(
+            TerminalKeyTranslator.commandNavigationAction(keyCode: 123, charactersIgnoringModifiers: nil),
+            .sendText("\u{01}")
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.commandNavigationAction(keyCode: 124, charactersIgnoringModifiers: nil),
+            .sendText("\u{05}")
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.commandNavigationAction(keyCode: 51, charactersIgnoringModifiers: nil),
+            .sendText("\u{15}")
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.commandNavigationAction(keyCode: 117, charactersIgnoringModifiers: nil),
+            .sendText("\u{0B}")
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.commandNavigationAction(keyCode: 47, charactersIgnoringModifiers: "."),
+            .sendText("\u{03}")
+        )
+
+        // Control+Arrow and Control+Space / Control+/
+        XCTAssertEqual(
+            TerminalKeyTranslator.translateSpecialKey(keyCode: 123, modifiers: .control, appCursor: false),
+            "\u{1B}[1;5D"
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.translateControlKey(keyCode: 49, charactersIgnoringModifiers: " "),
+            Data([0x00])
+        )
+        XCTAssertEqual(
+            TerminalKeyTranslator.translateControlKey(keyCode: 44, charactersIgnoringModifiers: "/"),
+            Data([0x1F])
+        )
+
+        // PageUp/PageDown scrolls in normal screen, sends escape sequence in alternate screen
+        XCTAssertEqual(
+            TerminalKeyTranslator.scrollbackAction(keyCode: 116, modifiers: [], isAlternateScreen: false, pageRows: 30),
+            .scrollBy(28)
+        )
+        XCTAssertNil(
+            TerminalKeyTranslator.scrollbackAction(keyCode: 116, modifiers: [], isAlternateScreen: true, pageRows: 30)
+        )
     }
 }

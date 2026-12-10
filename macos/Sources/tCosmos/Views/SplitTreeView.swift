@@ -153,11 +153,9 @@ private struct TerminalPaneContentView: View {
     @Binding var localSearchQuery: String
     let onSearchStep: (Int) -> Void
 
-    @State private var hoveredBlock: TerminalCommandBlock?
-    @State private var hoveredBlockTopY: CGFloat = 0
     @State private var stickyBlock: TerminalCommandBlock?
     @State private var hoveredLink: DetectedTerminalLink?
-    @State private var copiedBlockFeedback: Bool = false
+    @State private var paneContentSize: CGSize = CGSize(width: 640, height: 420)
 
     private var cwdLeafName: String {
         let trimmed = session.cwd.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -256,10 +254,6 @@ private struct TerminalPaneContentView: View {
                         onResetFontSize: {
                             appState.resetFontSize()
                         },
-                        onHoveredBlockChanged: { block, topY in
-                            hoveredBlock = block
-                            hoveredBlockTopY = topY
-                        },
                         onStickyBlockChanged: { block in
                             stickyBlock = block
                         },
@@ -296,57 +290,6 @@ private struct TerminalPaneContentView: View {
                             }
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    if let block = hoveredBlock, block.hasExecuted, !localSearchOpen, session.state != .exited {
-                        let yOffset = max(stickyBlock != nil ? 30 : 6, hoveredBlockTopY)
-                        HStack(spacing: 4) {
-                            if let cmd = block.commandText, !cmd.isEmpty {
-                                Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(cmd, forType: .string)
-                                    copiedBlockFeedback = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                                        copiedBlockFeedback = false
-                                    }
-                                } label: {
-                                    Label(copiedBlockFeedback ? "Copied" : "Cmd", systemImage: copiedBlockFeedback ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 10, weight: .medium))
-                                }
-                                .buttonStyle(CosmosSecondaryButtonStyle())
-                                .cosmosTooltip("Copy command: \(cmd)")
-                            }
-
-                            Button {
-                                let out = session.buffer.commandBlockOutputText(block)
-                                if !out.isEmpty {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(out, forType: .string)
-                                }
-                            } label: {
-                                Label("Output", systemImage: "text.alignleft")
-                                    .font(.system(size: 10, weight: .medium))
-                            }
-                            .buttonStyle(CosmosSecondaryButtonStyle())
-                            .cosmosTooltip("Copy block output")
-
-                            if let cmd = block.commandText, !cmd.isEmpty, session.state == .running {
-                                Button {
-                                    session.rerunCommand(cmd)
-                                } label: {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                .buttonStyle(CosmosSecondaryButtonStyle())
-                                .cosmosTooltip("Rerun: \(cmd)")
-                            }
-                        }
-                        .padding(3)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(CosmosUI.bgElevated.opacity(0.92)))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(CosmosUI.borderStrong, lineWidth: 1))
-                        .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
-                        .padding(.trailing, 14)
-                        .padding(.top, yOffset)
                     }
 
                     if let link = hoveredLink, !localSearchOpen {
@@ -428,6 +371,28 @@ private struct TerminalPaneContentView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(CosmosUI.borderStrong, lineWidth: 1))
                         .shadow(color: Color.black.opacity(0.4), radius: 10, y: 4)
                         .padding(10)
+                    }
+                }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear {
+                                paneContentSize = geo.size
+                            }
+                            .onChange(of: geo.size) { next in
+                                paneContentSize = next
+                            }
+                    }
+                    .allowsHitTesting(false)
+                )
+                .overlay(alignment: .topTrailing) {
+                    if !localSearchOpen {
+                        SubprocessLensOverlay(
+                            session: session,
+                            accentColor: theme.accent.swiftUIColor,
+                            containerSize: paneContentSize,
+                            topPadding: stickyBlock != nil ? 34 : 8
+                        )
                     }
                 }
             }

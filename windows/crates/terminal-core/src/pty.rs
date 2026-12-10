@@ -1,6 +1,6 @@
 use crate::{
     CloseMode, ExitStatus, JobCleanupCapability, LaunchError, PlatformCapabilities, SessionError,
-    SessionPolicy, ShellKind, TerminalSize,
+    SessionPolicy, ShellKind, SubprocessInfo, TerminalSize,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -56,5 +56,10 @@ pub trait PtySession: Send + Sync {
     /// Best-effort live working directory query via OS process inspection (fallback when shell doesn't emit OSC).
     fn query_cwd(&self) -> Option<String> {
         None
+    }
+
+    /// Best-effort inspection of nested descendant subprocesses (`depth >= 2`) under this PTY's shell.
+    fn query_subprocesses(&self) -> Vec<SubprocessInfo> {
+        Vec::new()
     }
 }

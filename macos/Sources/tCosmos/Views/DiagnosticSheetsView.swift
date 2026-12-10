@@ -1130,6 +1130,7 @@ public struct SettingsSheetView: View {
                         Toggle("Option key acts as Meta (Esc+)", isOn: $draft.optionAsMeta)
                         Toggle("Restore saved workspace layout & last terminal folders on launch", isOn: $draft.restoreWorkspaceOnStart)
                         Toggle("Enable Shell Integration (live OSC 7 folder tracking, command status & duration; never edits ~/.zshrc)", isOn: $draft.shellIntegrationEnabled)
+                        Toggle("Keep separate command history per terminal pane", isOn: $draft.separateTerminalHistory)
                         Toggle("Show active shell syntax clarity bar", isOn: $draft.showShellSyntaxHints)
                         Toggle("Show smart tab activity icons & proportional output glow", isOn: $draft.showTabActivityIndicators)
                         Toggle("Show macOS Menu Bar quick-launch item", isOn: $draft.showMenuBarItem)

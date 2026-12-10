@@ -78,6 +78,7 @@ public final class AppState: ObservableObject {
     private var profilesDoc: ProfilesDocument
     private var cwdTimer: Timer?
     private var processTimer: Timer?
+    private var processPollTick: UInt64 = 0
     private var updateTimer: Timer?
     private var updateTask: Task<Void, Never>?
     public var onSettingsChanged: ((AppSettings) -> Void)?
@@ -120,7 +121,7 @@ public final class AppState: ObservableObject {
         }
 
         processTimer?.invalidate()
-        processTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        processTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshAllForegroundProcesses()
             }
@@ -500,6 +501,7 @@ public final class AppState: ObservableObject {
             session.close(force: false)
             sessions.removeValue(forKey: paneId)
         }
+        ShellIntegrationService.removeHistoryFiles(forPaneId: paneId)
         guard let wsIdx = workspaces.firstIndex(where: { $0.id == activeWorkspaceId }),
               let tabIdx = workspaces[wsIdx].tabs.firstIndex(where: { $0.layout.allPaneIds.contains(paneId) }) else {
             return
@@ -566,6 +568,7 @@ public final class AppState: ObservableObject {
             if let session = sessions.removeValue(forKey: pid) {
                 session.close(force: false)
             }
+            ShellIntegrationService.removeHistoryFiles(forPaneId: pid)
         }
         zoomedPaneByTabId.removeValue(forKey: tabId)
         broadcastPaneIdsByTabId.removeValue(forKey: tabId)
@@ -599,6 +602,7 @@ public final class AppState: ObservableObject {
         for t in tabsToClose {
             for pid in t.layout.allPaneIds {
                 sessions.removeValue(forKey: pid)?.close(force: false)
+                ShellIntegrationService.removeHistoryFiles(forPaneId: pid)
             }
         }
         workspaces[wsIdx].tabs.removeAll { $0.tabId != tabId && !$0.pinned }
@@ -752,6 +756,7 @@ public final class AppState: ObservableObject {
         for tab in removed.tabs {
             for pid in tab.layout.allPaneIds {
                 sessions.removeValue(forKey: pid)?.close(force: false)
+                ShellIntegrationService.removeHistoryFiles(forPaneId: pid)
             }
         }
         if activeWorkspaceId == workspaceId {
@@ -1080,6 +1085,8 @@ public final class AppState: ObservableObject {
             overrideCwd: config.cwd,
             recoveryMode: recoveryMode,
             shellIntegrationEnabled: settings.shellIntegrationEnabled,
+            paneId: config.paneId,
+            separateTerminalHistory: settings.separateTerminalHistory,
             cols: 100,
             rows: 30
         )
@@ -1205,11 +1212,19 @@ public final class AppState: ObservableObject {
     }
 
     private func refreshAllForegroundProcesses() {
+        processPollTick &+= 1
+        let fullTick = (processPollTick % 2 == 0)
         for session in sessions.values where session.state == .running {
-            if settings.showTabActivityIndicators {
-                session.refreshForegroundProcess()
+            if fullTick {
+                if settings.showTabActivityIndicators {
+                    session.refreshForegroundProcess()
+                } else {
+                    session.refreshSubprocesses()
+                }
+                session.refreshGitStatus()
+            } else if session.commandRunning || !session.subprocesses.isEmpty {
+                session.refreshSubprocesses()
             }
-            session.refreshGitStatus()
         }
     }
 

@@ -16,6 +16,7 @@ import type {
   ProfilesListResponse,
   RecoveryMode,
   SessionEvent,
+  SubprocessInfo,
   UpdateCheckResult,
   UpdateProgressEvent,
   WorkspacesDocument,
@@ -32,6 +33,7 @@ export interface CreateSessionParams {
   extraEnvOverlays?: EnvOverlayOp[];
   extraArgs?: string[];
   recoveryMode?: RecoveryMode | null;
+  paneId?: string | null;
   cols: number;
   rows: number;
 }
@@ -115,6 +117,7 @@ const defaultSettings: AppSettings = {
   ambientEffect: "none",
   ambientEffectIntensity: 0.55,
   shellIntegrationEnabled: true,
+  separateTerminalHistory: true,
 };
 
 export const ipc = {
@@ -242,6 +245,26 @@ export const ipc = {
   async sessionsSnapshotCwds(): Promise<Record<string, CwdState>> {
     if (!isTauriRuntime()) return {};
     return invoke<Record<string, CwdState>>("sessions_snapshot_cwds");
+  },
+
+  async sessionsSnapshotSubprocesses(): Promise<Record<string, SubprocessInfo[]>> {
+    if (!isTauriRuntime()) return {};
+    return invoke<Record<string, SubprocessInfo[]>>("sessions_snapshot_subprocesses");
+  },
+
+  async sessionsReadSubprocessOutput(sessionId: string, pid: number): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string | null>("sessions_read_subprocess_output", { sessionId, pid });
+  },
+
+  async sessionsTerminateSubprocess(sessionId: string, pid: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("sessions_terminate_subprocess", { sessionId, pid });
+  },
+
+  async historyCleanupPane(paneId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("history_cleanup_pane", { paneId });
   },
 
   async inspectEnvironment(params: {

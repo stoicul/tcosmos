@@ -10,7 +10,7 @@ use std::time::Duration;
 use terminal_core::{
     CloseMode, ExitStatus, JobCleanupCapability, LaunchError, LaunchSpec, LaunchStage,
     NativeErrorInfo, PlatformCapabilities, PtyBackend, PtySession, SessionError, SpawnMetadata,
-    TerminalSize,
+    SubprocessInfo, TerminalSize,
 };
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE, STILL_ACTIVE};
@@ -367,6 +367,13 @@ impl PtySession for WindowsPtySession {
             return None;
         }
         crate::query_process_cwd(self.metadata.pid)
+    }
+
+    fn query_subprocesses(&self) -> Vec<SubprocessInfo> {
+        if self.state.lock().map(|g| g.closed).unwrap_or(true) {
+            return Vec::new();
+        }
+        crate::query_process_subprocesses(self.metadata.pid)
     }
 
     fn take_reader(&self) -> Result<Box<dyn Read + Send>, SessionError> {

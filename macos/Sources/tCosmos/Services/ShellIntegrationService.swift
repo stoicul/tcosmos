@@ -1,12 +1,75 @@
 import Foundation
 
 public enum ShellIntegrationService {
-    private static var baseIntegrationDirectory: URL {
+    private static var appSupportDirectory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return appSupport
-            .appendingPathComponent("tCosmos", isDirectory: true)
-            .appendingPathComponent("shell-integration", isDirectory: true)
+        return appSupport.appendingPathComponent("tCosmos", isDirectory: true)
+    }
+
+    private static var baseIntegrationDirectory: URL {
+        appSupportDirectory.appendingPathComponent("shell-integration", isDirectory: true)
+    }
+
+    public static var historyDirectory: URL {
+        appSupportDirectory.appendingPathComponent("history", isDirectory: true)
+    }
+
+    public static func sanitizedPaneToken(_ paneId: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = paneId.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let token = String(cleaned)
+        return token.isEmpty ? "default" : token
+    }
+
+    public static func historyFileURL(forPaneId paneId: String, shell: ShellKind) -> URL {
+        let token = sanitizedPaneToken(paneId)
+        switch shell {
+        case .zsh:
+            return historyDirectory.appendingPathComponent("\(token).zsh_history")
+        case .bash:
+            return historyDirectory.appendingPathComponent("\(token).bash_history")
+        case .fish:
+            let dataHome = ProcessInfo.processInfo.environment["XDG_DATA_HOME"]
+                .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share", isDirectory: true)
+            let fishToken = token.replacingOccurrences(of: "-", with: "_")
+            return dataHome
+                .appendingPathComponent("fish", isDirectory: true)
+                .appendingPathComponent("tcosmos_\(fishToken)_history")
+        case .pwsh, .sh, .custom:
+            return historyDirectory.appendingPathComponent("\(token).history")
+        }
+    }
+
+    public static func applyIsolatedHistory(
+        paneId: String,
+        shell: ShellKind,
+        environment: inout [String: String]
+    ) {
+        let token = sanitizedPaneToken(paneId)
+        switch shell {
+        case .fish:
+            let fishToken = token.replacingOccurrences(of: "-", with: "_")
+            let sessionName = "tcosmos_\(fishToken)"
+            environment["TCOSMOS_FISH_HISTORY"] = sessionName
+            environment["fish_history"] = sessionName
+            environment.removeValue(forKey: "TCOSMOS_HISTFILE")
+        case .zsh, .bash, .sh, .custom, .pwsh:
+            try? FileManager.default.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
+            let fileURL = historyFileURL(forPaneId: paneId, shell: shell)
+            environment["TCOSMOS_HISTFILE"] = fileURL.path
+            environment["HISTFILE"] = fileURL.path
+            environment.removeValue(forKey: "TCOSMOS_FISH_HISTORY")
+        }
+    }
+
+    public static func removeHistoryFiles(forPaneId paneId: String) {
+        let token = sanitizedPaneToken(paneId)
+        for shell in [ShellKind.zsh, .bash, .fish, .sh] {
+            let url = historyFileURL(forPaneId: token, shell: shell)
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// Configures non-intrusive shell integration in Application Support without touching ~/.zshrc or ~/.bashrc.
@@ -104,6 +167,15 @@ public enum ShellIntegrationService {
               source "$_tcosmos_orig_zdotdir/.zshrc"
             fi
 
+            if [[ -n "${TCOSMOS_HISTFILE:-}" ]]; then
+              export HISTFILE="$TCOSMOS_HISTFILE"
+              mkdir -p "${HISTFILE:h}" 2>/dev/null || true
+              [[ -z "${HISTSIZE:-}" || "${HISTSIZE:-0}" -lt 5000 ]] && HISTSIZE=10000
+              [[ -z "${SAVEHIST:-}" || "${SAVEHIST:-0}" -lt 5000 ]] && SAVEHIST=10000
+              unsetopt SHARE_HISTORY 2>/dev/null || true
+              setopt APPEND_HISTORY INC_APPEND_HISTORY 2>/dev/null || true
+            fi
+
             if [[ -z "${__TCOSMOS_ZSH_HOOKS_INSTALLED:-}" ]]; then
               __TCOSMOS_ZSH_HOOKS_INSTALLED=1
               autoload -Uz add-zsh-hook 2>/dev/null || true
@@ -145,6 +217,9 @@ public enum ShellIntegrationService {
             if [[ -f "$_tcosmos_orig_zdotdir/.zlogin" ]]; then
               source "$_tcosmos_orig_zdotdir/.zlogin"
             fi
+            if [[ -n "${TCOSMOS_HISTFILE:-}" ]]; then
+              export HISTFILE="$TCOSMOS_HISTFILE"
+            fi
             """
             try zlogin.write(to: dir.appendingPathComponent(".zlogin"), atomically: true, encoding: .utf8)
             return dir
@@ -175,6 +250,14 @@ public enum ShellIntegrationService {
             fi
             unset TCOSMOS_BASH_LOGIN
 
+            if [[ -n "${TCOSMOS_HISTFILE:-}" ]]; then
+              export HISTFILE="$TCOSMOS_HISTFILE"
+              mkdir -p "$(dirname "$HISTFILE")" 2>/dev/null || true
+              [[ -z "${HISTSIZE:-}" || "${HISTSIZE:-0}" -lt 5000 ]] && HISTSIZE=10000
+              [[ -z "${HISTFILESIZE:-}" || "${HISTFILESIZE:-0}" -lt 5000 ]] && HISTFILESIZE=20000
+              shopt -s histappend 2>/dev/null || true
+            fi
+
             if [[ -z "${__TCOSMOS_BASH_HOOKED:-}" ]]; then
               __TCOSMOS_BASH_HOOKED=1
               __tcosmos_in_cmd=0
@@ -192,6 +275,9 @@ public enum ShellIntegrationService {
                 if [[ $__tcosmos_in_cmd -eq 1 ]]; then
                   printf '\\e]133;D;%d\\a' "$rc"
                   __tcosmos_in_cmd=0
+                fi
+                if [[ -n "${TCOSMOS_HISTFILE:-}" ]]; then
+                  history -a 2>/dev/null || true
                 fi
                 local p="${PWD//\\%/%25}"
                 p="${p// /%20}"
@@ -223,6 +309,9 @@ public enum ShellIntegrationService {
             let script = """
             # tCosmos non-intrusive fish integration
             if status is-interactive
+              if set -q TCOSMOS_FISH_HISTORY
+                set -gx fish_history "$TCOSMOS_FISH_HISTORY"
+              end
               function __tcosmos_prompt --on-event fish_prompt
                 set -l rc $status
                 if set -q __tcosmos_cmd_active

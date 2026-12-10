@@ -1067,6 +1067,23 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
     }
 
+    private func makeContextMenuItem(
+        title: String,
+        action: Selector,
+        symbol: String,
+        isEnabled: Bool = true
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.isEnabled = isEnabled
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)) {
+            image.isTemplate = true
+            item.image = image
+        }
+        return item
+    }
+
     public override func menu(for event: NSEvent) -> NSMenu? {
         window?.makeFirstResponder(self)
         onFocus?()
@@ -1078,80 +1095,49 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
 
         if let link = contextMenuLink {
             let openTitle: String
+            let openSymbol: String
             switch link.kind {
-            case .url: openTitle = "Open URL"
-            case .filePath: openTitle = "Open File"
+            case .url:
+                openTitle = "Open URL"
+                openSymbol = "arrow.up.right.square"
+            case .filePath:
+                openTitle = "Open File"
+                openSymbol = "doc.text"
             }
-            let openItem = NSMenuItem(title: openTitle, action: #selector(ctxOpenLink), keyEquivalent: "")
-            openItem.target = self
-            menu.addItem(openItem)
-
-            let copyLinkItem = NSMenuItem(title: "Copy Link Target", action: #selector(ctxCopyLinkTarget), keyEquivalent: "")
-            copyLinkItem.target = self
-            menu.addItem(copyLinkItem)
+            menu.addItem(makeContextMenuItem(title: openTitle, action: #selector(ctxOpenLink), symbol: openSymbol))
+            menu.addItem(makeContextMenuItem(title: "Copy Link Target", action: #selector(ctxCopyLinkTarget), symbol: "link"))
             menu.addItem(.separator())
         }
 
         let hasSelection = selectionStart != nil && selectionEnd != nil && selectionStart != selectionEnd
-        let copyItem = NSMenuItem(title: "Copy", action: #selector(ctxCopy), keyEquivalent: "")
-        copyItem.target = self
-        copyItem.isEnabled = hasSelection
-        menu.addItem(copyItem)
-
-        let pasteItem = NSMenuItem(title: "Paste", action: #selector(ctxPaste), keyEquivalent: "")
-        pasteItem.target = self
-        menu.addItem(pasteItem)
-
-        let selectAllItem = NSMenuItem(title: "Select All", action: #selector(ctxSelectAll), keyEquivalent: "")
-        selectAllItem.target = self
-        menu.addItem(selectAllItem)
+        menu.addItem(makeContextMenuItem(title: "Copy", action: #selector(ctxCopy), symbol: "doc.on.doc", isEnabled: hasSelection))
+        menu.addItem(makeContextMenuItem(title: "Paste", action: #selector(ctxPaste), symbol: "doc.on.clipboard"))
+        menu.addItem(makeContextMenuItem(title: "Select All", action: #selector(ctxSelectAll), symbol: "square.dashed"))
 
         if let block = contextMenuBlock, block.hasExecuted {
             menu.addItem(.separator())
             if let cmd = block.commandText, !cmd.isEmpty {
-                let copyCmdItem = NSMenuItem(title: "Copy Block Command", action: #selector(ctxCopyBlockCommand), keyEquivalent: "")
-                copyCmdItem.target = self
-                menu.addItem(copyCmdItem)
+                menu.addItem(makeContextMenuItem(title: "Copy Block Command", action: #selector(ctxCopyBlockCommand), symbol: "terminal"))
             }
-            let copyOutItem = NSMenuItem(title: "Copy Block Output", action: #selector(ctxCopyBlockOutput), keyEquivalent: "")
-            copyOutItem.target = self
-            menu.addItem(copyOutItem)
+            menu.addItem(makeContextMenuItem(title: "Copy Block Output", action: #selector(ctxCopyBlockOutput), symbol: "text.alignleft"))
             if let cmd = block.commandText, !cmd.isEmpty, session?.state == .running {
-                let rerunItem = NSMenuItem(title: "Rerun Command", action: #selector(ctxRerunBlockCommand), keyEquivalent: "")
-                rerunItem.target = self
-                menu.addItem(rerunItem)
+                menu.addItem(makeContextMenuItem(title: "Rerun Command", action: #selector(ctxRerunBlockCommand), symbol: "arrow.clockwise"))
             }
         }
 
         if let buffer = session?.buffer, !buffer.commandBlocks.isEmpty {
             menu.addItem(.separator())
-            let prevItem = NSMenuItem(title: "Previous Prompt (⌘↑)", action: #selector(ctxPrevPrompt), keyEquivalent: "")
-            prevItem.target = self
-            menu.addItem(prevItem)
-            let nextItem = NSMenuItem(title: "Next Prompt (⌘↓)", action: #selector(ctxNextPrompt), keyEquivalent: "")
-            nextItem.target = self
-            menu.addItem(nextItem)
+            menu.addItem(makeContextMenuItem(title: "Previous Prompt (⌘↑)", action: #selector(ctxPrevPrompt), symbol: "arrow.up"))
+            menu.addItem(makeContextMenuItem(title: "Next Prompt (⌘↓)", action: #selector(ctxNextPrompt), symbol: "arrow.down"))
         }
 
         menu.addItem(.separator())
-
-        let findItem = NSMenuItem(title: "Find in Terminal...", action: #selector(ctxFind), keyEquivalent: "")
-        findItem.target = self
-        menu.addItem(findItem)
-
-        let clearItem = NSMenuItem(title: "Clear Scrollback", action: #selector(ctxClear), keyEquivalent: "")
-        clearItem.target = self
-        menu.addItem(clearItem)
+        menu.addItem(makeContextMenuItem(title: "Find in Terminal...", action: #selector(ctxFind), symbol: "magnifyingglass"))
+        menu.addItem(makeContextMenuItem(title: "Clear Scrollback", action: #selector(ctxClear), symbol: "trash"))
 
         menu.addItem(.separator())
-
-        let splitRightItem = NSMenuItem(title: "Split Right", action: #selector(ctxSplitRight), keyEquivalent: "")
-        splitRightItem.target = self
-        menu.addItem(splitRightItem)
-
-        let splitDownItem = NSMenuItem(title: "Split Down", action: #selector(ctxSplitDown), keyEquivalent: "")
-        splitDownItem.target = self
-        menu.addItem(splitDownItem)
+        menu.addItem(makeContextMenuItem(title: "Split Right", action: #selector(ctxSplitRight), symbol: "rectangle.split.2x1"))
+        menu.addItem(makeContextMenuItem(title: "Split Down", action: #selector(ctxSplitDown), symbol: "rectangle.split.1x2"))
 
         return menu
     }
@@ -1215,29 +1201,60 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return false }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command {
-            if event.keyCode == 126 {
-                jumpToPreviousPrompt()
-                return true
-            }
-            if event.keyCode == 125 {
-                jumpToNextPrompt()
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let baseMods = flags.intersection([.command, .option, .control])
+
+        if baseMods == .command && !flags.contains(.shift) {
+            if let action = TerminalKeyTranslator.commandNavigationAction(
+                keyCode: event.keyCode,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers
+            ) {
+                switch action {
+                case .sendText(let seq):
+                    scrollOffsetFromBottom = 0
+                    cursorBlinkOn = true
+                    sendInput(text: seq)
+                case .previousPromptOrScrollPageUp:
+                    if let buffer = session?.buffer, !buffer.commandBlocks.isEmpty {
+                        jumpToPreviousPrompt()
+                    } else {
+                        scrollScrollback(lines: max(1, (session?.buffer.rows ?? 24) - 2))
+                    }
+                case .nextPromptOrScrollPageDown:
+                    if let buffer = session?.buffer, !buffer.commandBlocks.isEmpty {
+                        jumpToNextPrompt()
+                    } else {
+                        scrollScrollback(lines: -max(1, (session?.buffer.rows ?? 24) - 2))
+                    }
+                case .scrollToTop:
+                    if let buffer = session?.buffer {
+                        scrollScrollback(lines: max(0, buffer.totalLinesCount - buffer.rows))
+                    }
+                case .scrollToBottom:
+                    scrollOffsetFromBottom = 0
+                    syncViewportMetadata()
+                    needsDisplay = true
+                case .scrollLineUp:
+                    scrollScrollback(lines: 1)
+                case .scrollLineDown:
+                    scrollScrollback(lines: -1)
+                }
                 return true
             }
         }
-        if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
+
+        if baseMods == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
             switch chars {
-            case "c":
+            case "c" where !flags.contains(.shift):
                 copySelection()
                 return true
-            case "v":
+            case "v" where !flags.contains(.shift):
                 pasteClipboard()
                 return true
-            case "a":
+            case "a" where !flags.contains(.shift):
                 selectAllText()
                 return true
-            case "k":
+            case "k" where !flags.contains(.shift):
                 session?.buffer.clearAll()
                 scrollOffsetFromBottom = 0
                 resetBlockHoverAndStickyState()
@@ -1246,10 +1263,10 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
             case "=", "+":
                 onAdjustFontSize?(1)
                 return true
-            case "-":
+            case "-" where !flags.contains(.shift):
                 onAdjustFontSize?(-1)
                 return true
-            case "0":
+            case "0" where !flags.contains(.shift):
                 onResetFontSize?()
                 return true
             default:
@@ -1259,65 +1276,66 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         return super.performKeyEquivalent(with: event)
     }
 
+    private func scrollScrollback(lines delta: Int) {
+        guard let buffer = session?.buffer, !buffer.isAlternateScreen else { return }
+        let maxOffset = max(0, buffer.totalLinesCount - buffer.rows)
+        let next = min(max(0, scrollOffsetFromBottom + delta), maxOffset)
+        if next != scrollOffsetFromBottom {
+            scrollOffsetFromBottom = next
+            syncViewportMetadata()
+            needsDisplay = true
+        }
+    }
+
     public override func keyDown(with event: NSEvent) {
         guard let session else { return }
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        if let scrollAction = TerminalKeyTranslator.scrollbackAction(
+            keyCode: event.keyCode,
+            modifiers: flags,
+            isAlternateScreen: session.buffer.isAlternateScreen,
+            pageRows: session.buffer.rows
+        ) {
+            switch scrollAction {
+            case .scrollBy(let delta):
+                scrollScrollback(lines: delta)
+            case .scrollToBottom:
+                scrollOffsetFromBottom = 0
+                syncViewportMetadata()
+                needsDisplay = true
+            }
+            return
+        }
+
         scrollOffsetFromBottom = 0
         cursorBlinkOn = true
 
-        if let special = translateSpecialKey(event, appCursor: session.buffer.applicationCursorKeys) {
+        if let special = TerminalKeyTranslator.translateSpecialKey(
+            keyCode: event.keyCode,
+            modifiers: flags,
+            appCursor: session.buffer.applicationCursorKeys
+        ) {
             sendInput(text: special)
             return
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags.contains(.control),
-           let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first {
-            let code = scalar.value
-            if code >= 0x40 && code <= 0x7E {
-                let ctrlByte = UInt8(code & 0x1F)
-                sendInput(data: Data([ctrlByte]))
-                return
-            }
+        if flags.contains(.control), !flags.contains(.command),
+           let ctrlData = TerminalKeyTranslator.translateControlKey(
+               keyCode: event.keyCode,
+               charactersIgnoringModifiers: event.charactersIgnoringModifiers
+           ) {
+            sendInput(data: ctrlData)
+            return
         }
 
-        if optionAsMeta && flags.contains(.option),
+        if optionAsMeta && flags.contains(.option) && !flags.contains(.command),
            let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
             sendInput(text: "\u{1B}\(chars)")
             return
         }
 
         interpretKeyEvents([event])
-    }
-
-    private func translateSpecialKey(_ event: NSEvent, appCursor: Bool) -> String? {
-        switch event.keyCode {
-        case 36, 76: return "\r"        // Return / Keypad Enter
-        case 51: return "\u{7F}"        // Backspace (DEL)
-        case 48: return event.modifierFlags.contains(.shift) ? "\u{1B}[Z" : "\t"
-        case 53: return "\u{1B}"        // Escape
-        case 126: return appCursor ? "\u{1B}OA" : "\u{1B}[A" // Up
-        case 125: return appCursor ? "\u{1B}OB" : "\u{1B}[B" // Down
-        case 124: return appCursor ? "\u{1B}OC" : "\u{1B}[C" // Right
-        case 123: return appCursor ? "\u{1B}OD" : "\u{1B}[D" // Left
-        case 115: return "\u{1B}[H"     // Home
-        case 119: return "\u{1B}[F"     // End
-        case 116: return "\u{1B}[5~"    // PageUp
-        case 121: return "\u{1B}[6~"    // PageDown
-        case 117: return "\u{1B}[3~"    // Forward Delete
-        case 122: return "\u{1B}OP"     // F1
-        case 120: return "\u{1B}OQ"     // F2
-        case 99:  return "\u{1B}OR"     // F3
-        case 118: return "\u{1B}OS"     // F4
-        case 96:  return "\u{1B}[15~"   // F5
-        case 97:  return "\u{1B}[17~"   // F6
-        case 98:  return "\u{1B}[18~"   // F7
-        case 100: return "\u{1B}[19~"   // F8
-        case 101: return "\u{1B}[20~"   // F9
-        case 109: return "\u{1B}[21~"   // F10
-        case 103: return "\u{1B}[23~"   // F11
-        case 111: return "\u{1B}[24~"   // F12
-        default: return nil
-        }
     }
 
     public func selectAllText() {
@@ -1418,4 +1436,156 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         return window.convertToScreen(winRect)
     }
     public func characterIndex(for point: NSPoint) -> Int { 0 }
+}
+
+// MARK: - macOS Terminal Key Translation
+
+public enum TerminalKeyTranslator {
+    public enum CommandAction: Equatable {
+        case sendText(String)
+        case previousPromptOrScrollPageUp
+        case nextPromptOrScrollPageDown
+        case scrollToTop
+        case scrollToBottom
+        case scrollLineUp
+        case scrollLineDown
+    }
+
+    public enum ScrollAction: Equatable {
+        case scrollBy(Int)
+        case scrollToBottom
+    }
+
+    public static func commandNavigationAction(
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?
+    ) -> CommandAction? {
+        switch keyCode {
+        case 123: return .sendText("\u{01}")        // Cmd+Left -> Ctrl+A (beginning of line)
+        case 124: return .sendText("\u{05}")        // Cmd+Right -> Ctrl+E (end of line)
+        case 51:  return .sendText("\u{15}")        // Cmd+Backspace -> Ctrl+U (delete to line start)
+        case 117: return .sendText("\u{0B}")        // Cmd+ForwardDelete -> Ctrl+K (delete to line end)
+        case 126: return .previousPromptOrScrollPageUp   // Cmd+Up
+        case 125: return .nextPromptOrScrollPageDown     // Cmd+Down
+        case 115: return .scrollToTop               // Cmd+Home
+        case 119: return .scrollToBottom            // Cmd+End
+        case 116: return .scrollLineUp              // Cmd+PageUp
+        case 121: return .scrollLineDown            // Cmd+PageDown
+        default:
+            if charactersIgnoringModifiers == "." {
+                return .sendText("\u{03}")          // Cmd+. -> Ctrl+C (interrupt)
+            }
+            return nil
+        }
+    }
+
+    public static func scrollbackAction(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isAlternateScreen: Bool,
+        pageRows: Int
+    ) -> ScrollAction? {
+        guard !isAlternateScreen else { return nil }
+        let nonShift = modifiers.intersection([.command, .option, .control])
+        guard nonShift.isEmpty else { return nil }
+        let pageStep = max(1, pageRows - 2)
+        switch keyCode {
+        case 116: return .scrollBy(pageStep)        // PageUp / Fn+Up
+        case 121: return .scrollBy(-pageStep)       // PageDown / Fn+Down
+        default: return nil
+        }
+    }
+
+    public static func translateSpecialKey(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        appCursor: Bool
+    ) -> String? {
+        let hasShift = modifiers.contains(.shift)
+        let hasOption = modifiers.contains(.option)
+        let hasControl = modifiers.contains(.control)
+        let hasCommand = modifiers.contains(.command)
+        let xtermMod = 1 + (hasShift ? 1 : 0) + (hasOption ? 2 : 0) + (hasControl ? 4 : 0)
+
+        // macOS Terminal.app word navigation & word deletion with Option
+        if hasOption && !hasCommand && !hasControl && !hasShift {
+            switch keyCode {
+            case 123: return "\u{1B}b"              // Option+Left -> backward-word
+            case 124: return "\u{1B}f"              // Option+Right -> forward-word
+            case 51:  return "\u{1B}\u{7F}"         // Option+Backspace -> backward-kill-word
+            case 117: return "\u{1B}d"              // Option+ForwardDelete -> kill-word
+            default: break
+            }
+        }
+
+        if hasControl && !hasCommand && !hasOption && keyCode == 51 {
+            return "\u{08}"                         // Ctrl+Backspace -> BS
+        }
+
+        switch keyCode {
+        case 36, 76: return "\r"                    // Return / Keypad Enter
+        case 51:     return "\u{7F}"                // Backspace (DEL)
+        case 48:     return hasShift ? "\u{1B}[Z" : "\t"
+        case 53:     return hasOption ? "\u{1B}\u{1B}" : "\u{1B}" // Escape
+        case 126:    return csiCursor("A", mod: xtermMod, appCursor: appCursor) // Up
+        case 125:    return csiCursor("B", mod: xtermMod, appCursor: appCursor) // Down
+        case 124:    return csiCursor("C", mod: xtermMod, appCursor: appCursor) // Right
+        case 123:    return csiCursor("D", mod: xtermMod, appCursor: appCursor) // Left
+        case 115:    return xtermMod > 1 ? "\u{1B}[1;\(xtermMod)H" : "\u{1B}[H" // Home
+        case 119:    return xtermMod > 1 ? "\u{1B}[1;\(xtermMod)F" : "\u{1B}[F" // End
+        case 116:    return xtermMod > 1 ? "\u{1B}[5;\(xtermMod)~" : "\u{1B}[5~" // PageUp
+        case 121:    return xtermMod > 1 ? "\u{1B}[6;\(xtermMod)~" : "\u{1B}[6~" // PageDown
+        case 117:    return xtermMod > 1 ? "\u{1B}[3;\(xtermMod)~" : "\u{1B}[3~" // Forward Delete
+        case 122:    return xtermMod > 1 ? "\u{1B}[1;\(xtermMod)P" : "\u{1B}OP"  // F1
+        case 120:    return xtermMod > 1 ? "\u{1B}[1;\(xtermMod)Q" : "\u{1B}OQ"  // F2
+        case 99:     return xtermMod > 1 ? "\u{1B}[1;\(xtermMod)R" : "\u{1B}OR"  // F3
+        case 118:    return xtermMod > 1 ? "\u{1B}[1;\(xtermMod)S" : "\u{1B}OS"  // F4
+        case 96:     return csiTilde(15, mod: xtermMod) // F5
+        case 97:     return csiTilde(17, mod: xtermMod) // F6
+        case 98:     return csiTilde(18, mod: xtermMod) // F7
+        case 100:    return csiTilde(19, mod: xtermMod) // F8
+        case 101:    return csiTilde(20, mod: xtermMod) // F9
+        case 109:    return csiTilde(21, mod: xtermMod) // F10
+        case 103:    return csiTilde(23, mod: xtermMod) // F11
+        case 111:    return csiTilde(24, mod: xtermMod) // F12
+        default:     return nil
+        }
+    }
+
+    public static func translateControlKey(
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?
+    ) -> Data? {
+        if keyCode == 49 || charactersIgnoringModifiers == " " {
+            return Data([0x00])                    // Ctrl+Space -> NUL
+        }
+        if let scalar = charactersIgnoringModifiers?.unicodeScalars.first {
+            let code = scalar.value
+            if code >= 0x40 && code <= 0x7E {
+                return Data([UInt8(code & 0x1F)])
+            }
+            switch scalar {
+            case "/", "-", "_":
+                return Data([0x1F])                 // Ctrl+/ or Ctrl+- -> US (undo)
+            case "2", "@":
+                return Data([0x00])
+            case "6", "^":
+                return Data([0x1E])
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    private static func csiCursor(_ final: String, mod: Int, appCursor: Bool) -> String {
+        if mod > 1 {
+            return "\u{1B}[1;\(mod)\(final)"
+        }
+        return appCursor ? "\u{1B}O\(final)" : "\u{1B}[\(final)"
+    }
+
+    private static func csiTilde(_ num: Int, mod: Int) -> String {
+        mod > 1 ? "\u{1B}[\(num);\(mod)~" : "\u{1B}[\(num)~"
+    }
 }

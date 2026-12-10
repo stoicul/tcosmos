@@ -458,6 +458,8 @@ fn run_launch(
         size: TerminalSize { cols: 120, rows: 30 },
         session_policy: SessionPolicy::default(),
         shell_integration_dir: None,
+        pane_id: None,
+        history_dir: None,
     };
 
     let created = match manager.create_session(

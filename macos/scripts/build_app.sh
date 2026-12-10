@@ -8,7 +8,7 @@ if [ -z "$APP_VERSION" ]; then
         APP_VERSION="${BASH_REMATCH[1]}"
     fi
 fi
-APP_VERSION="${APP_VERSION:-0.3.1}"
+APP_VERSION="${APP_VERSION:-0.3.2}"
 
 echo "🚀 Building tCosmos v${APP_VERSION} in release mode..."
 swift build -c release

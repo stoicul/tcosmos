@@ -327,6 +327,15 @@ export const SettingsModal: React.FC = () => {
           <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input
               type="checkbox"
+              checked={settings.separateTerminalHistory}
+              onChange={(e) => void updateSettings({ separateTerminalHistory: e.target.checked })}
+            />
+            Keep separate command history per terminal pane (PowerShell &amp; Git Bash)
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input
+              type="checkbox"
               checked={settings.showShellSyntaxHints}
               onChange={(e) => void updateSettings({ showShellSyntaxHints: e.target.checked })}
             />

@@ -144,6 +144,8 @@ fn conpty_roundtrips_crt_arguments_unicode_and_isolated_env() {
         size: TerminalSize { cols: 200, rows: 30 },
         session_policy: SessionPolicy::default(),
         shell_integration_dir: None,
+        pane_id: None,
+        history_dir: None,
     };
 
     let (raw, exit_code, _) = run_session_to_completion(&manager, req, None, Duration::from_secs(8));
@@ -191,6 +193,8 @@ fn real_cmd_interactive_io_resize_and_clean_exit() {
         size: TerminalSize { cols: 120, rows: 30 },
         session_policy: SessionPolicy::default(),
         shell_integration_dir: None,
+        pane_id: None,
+        history_dir: None,
     };
 
     let (raw, code, _) = run_session_to_completion(
@@ -232,6 +236,8 @@ fn real_powershell51_regression_polluted_psmodulepath_and_minimal_recovery() {
         size: TerminalSize { cols: 120, rows: 30 },
         session_policy: SessionPolicy::default(),
         shell_integration_dir: None,
+        pane_id: None,
+        history_dir: None,
     };
 
     let (raw, code, _) =
@@ -261,6 +267,8 @@ fn real_powershell51_regression_polluted_psmodulepath_and_minimal_recovery() {
         size: TerminalSize { cols: 120, rows: 30 },
         session_policy: SessionPolicy::default(),
         shell_integration_dir: None,
+        pane_id: None,
+        history_dir: None,
     };
 
     let (_, code_fail, got_failure_report) =
@@ -297,6 +305,8 @@ fn window_authorization_blocks_cross_window_access() {
                 size: TerminalSize::default(),
                 session_policy: SessionPolicy::default(),
                 shell_integration_dir: None,
+        pane_id: None,
+        history_dir: None,
             },
             vec![],
             Arc::new(|_| {}),
@@ -351,6 +361,8 @@ fn repeated_open_close_cycles_do_not_deadlock_or_leak_sessions() {
                     size: TerminalSize { cols: 80, rows: 24 },
                     session_policy: SessionPolicy::default(),
                     shell_integration_dir: None,
+        pane_id: None,
+        history_dir: None,
                 },
                 vec![],
                 Arc::new(|_| {}),

@@ -58,6 +58,39 @@ int tcosmos_pty_listening_ports(
     size_t *out_count
 );
 
+#define TCOSMOS_MAX_SUBPROCESSES 32
+#define TCOSMOS_MAX_SUBPROC_PORTS 8
+
+typedef struct {
+    pid_t pid;
+    pid_t ppid;
+    uint32_t depth;
+    uint64_t start_time_sec;
+    uint64_t resident_bytes;
+    uint64_t cpu_time_ns;
+    uint8_t is_foreground;
+    uint8_t state;
+    uint8_t stdout_is_pipe;
+    uint8_t stderr_is_pipe;
+    uint16_t port_count;
+    uint16_t ports[TCOSMOS_MAX_SUBPROC_PORTS];
+    char name[128];
+    char cmdline[1024];
+    char cwd[1024];
+    char stdout_path[1024];
+    char stderr_path[1024];
+} tcosmos_subprocess_info;
+
+/// Collects active descendant processes under `shell_pid` (excluding `shell_pid` itself).
+/// Returns 0 on success with `*out_count` populated, or -1 on invalid arguments.
+int tcosmos_pty_subprocesses(
+    int master_fd,
+    pid_t shell_pid,
+    tcosmos_subprocess_info *out_items,
+    size_t max_items,
+    size_t *out_count
+);
+
 /// Looks up the current user's login shell and home directory via `getpwuid(getuid())`.
 /// Returns 0 on success, -1 on error.
 int tcosmos_current_user_info(
