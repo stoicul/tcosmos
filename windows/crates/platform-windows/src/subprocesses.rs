@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileType, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_TYPE_DISK, FILE_TYPE_PIPE,
-    VOLUME_NAME_DOS,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -304,7 +304,9 @@ fn inspect_peb_details(
                             let len = GetFinalPathNameByHandleW(
                                 dup.raw(),
                                 &mut path_buf,
-                                VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+                                GETFINALPATHNAMEBYHANDLE_FLAGS(
+                                    VOLUME_NAME_DOS.0 | FILE_NAME_NORMALIZED.0,
+                                ),
                             ) as usize;
                             if len > 0 && len < path_buf.len() {
                                 let raw_path = String::from_utf16_lossy(&path_buf[..len]);

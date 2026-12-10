@@ -62,4 +62,13 @@ pub trait PtySession: Send + Sync {
     fn query_subprocesses(&self) -> Vec<SubprocessInfo> {
         Vec::new()
     }
+
+    /// Best-effort termination of a nested descendant subprocess (`depth >= 2`) under this PTY's shell.
+    fn terminate_subprocess(&self, _target_pid: u32) -> Result<(), SessionError> {
+        Err(SessionError::Native {
+            operation: "terminate_subprocess".into(),
+            message: "Subprocess termination is not supported by this PTY backend".into(),
+            info: None,
+        })
+    }
 }

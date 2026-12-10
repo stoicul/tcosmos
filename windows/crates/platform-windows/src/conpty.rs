@@ -376,6 +376,22 @@ impl PtySession for WindowsPtySession {
         crate::query_process_subprocesses(self.metadata.pid)
     }
 
+    fn terminate_subprocess(&self, target_pid: u32) -> Result<(), SessionError> {
+        if self.state.lock().map(|g| g.closed).unwrap_or(true) {
+            return Err(SessionError::SessionEnded(format!(
+                "pid {}",
+                self.metadata.pid
+            )));
+        }
+        crate::terminate_subprocess_pid(self.metadata.pid, target_pid).map_err(|msg| {
+            SessionError::Native {
+                operation: "terminate_subprocess".into(),
+                message: msg,
+                info: None,
+            }
+        })
+    }
+
     fn take_reader(&self) -> Result<Box<dyn Read + Send>, SessionError> {
         let handle = self
             .reader

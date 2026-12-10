@@ -5,12 +5,19 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ## [Unreleased]
 
 ### Windows
-- Added top-right vertical subprocess bubbles and expandable lens inspector for nested child processes.
-- Added separate command history per terminal pane (PowerShell & Git Bash) with a toggle in Settings.
-- Moved command block copy/rerun actions to a right-click context menu with icons so terminal output is never covered.
+- *(None yet)*
 
 ### macOS
 - *(None yet)*
+
+## [windows-v0.2.4] - 2026-12-10
+
+### Added
+- Top-right vertical subprocess bubbles and expandable lens inspector for nested child processes.
+- Separate command history per terminal pane (PowerShell & Git Bash) with a toggle in Settings.
+
+### Changed
+- Moved command block copy and rerun actions to a right-click context menu with icons so terminal output is never covered.
 
 ## [macos-v0.3.2] - 2026-12-10
 

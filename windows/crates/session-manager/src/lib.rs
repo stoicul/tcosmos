@@ -736,26 +736,7 @@ impl SessionManager {
         target_pid: u32,
     ) -> Result<(), SessionError> {
         let session = self.get_authorized_session(owner_window, session_id)?;
-        let shell_pid = session.pty.metadata().pid;
-        #[cfg(windows)]
-        {
-            platform_windows::terminate_subprocess_pid(shell_pid, target_pid).map_err(|msg| {
-                SessionError::Native {
-                    operation: "terminate_subprocess".into(),
-                    message: msg,
-                    info: None,
-                }
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (shell_pid, target_pid);
-            Err(SessionError::Native {
-                operation: "terminate_subprocess".into(),
-                message: "Subprocess termination is only supported on Windows".into(),
-                info: None,
-            })
-        }
+        session.pty.terminate_subprocess(target_pid)
     }
 
     /// Close all sessions owned by a window (e.g. on window destruction or app shutdown).
