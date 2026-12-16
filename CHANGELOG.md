@@ -5,7 +5,7 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ## [Unreleased]
 
 ### Windows
-- *(None yet)*
+- Enlarged Windows taskbar icon artwork to full-bleed 99% canvas fill with 9 native DPI ICO sizes.
 
 ### macOS
 - *(None yet)*
