@@ -499,4 +499,40 @@ final class tCosmosTests: XCTestCase {
             TerminalKeyTranslator.scrollbackAction(keyCode: 116, modifiers: [], isAlternateScreen: true, pageRows: 30)
         )
     }
+
+    @MainActor
+    func testAppSettingsTabSleepTimeoutDefaultsAndPersistence() throws {
+        let legacyJson = #"{"schemaVersion":1,"themeId":"cosmos-dark"}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(decoded.tabSleepTimeoutMinutes, 15)
+
+        var custom = decoded
+        custom.tabSleepTimeoutMinutes = 30
+        let encoded = try JSONEncoder().encode(custom)
+        let roundtripped = try JSONDecoder().decode(AppSettings.self, from: encoded)
+        XCTAssertEqual(roundtripped.tabSleepTimeoutMinutes, 30)
+    }
+
+    @MainActor
+    func testTabSleepStateAndGuards() {
+        let state = AppState()
+        let pActive = TerminalPaneConfig(paneId: "p-active", profileId: "local.zsh")
+        let pBg = TerminalPaneConfig(paneId: "p-bg", profileId: "local.zsh", cwd: "/tmp")
+        let activeTab = WorkspaceTab(tabId: "t-active", title: "Active", layout: .terminal(pActive))
+        let bgTab = WorkspaceTab(tabId: "t-bg", title: "Background", layout: .terminal(pBg))
+        let ws = Workspace(id: "ws-1", name: "Main", tabs: [activeTab, bgTab], activeTabId: "t-active")
+        state.workspaces = [ws]
+        state.activeWorkspaceId = ws.id
+        state.focusedPaneId = "p-active"
+
+        // Without live sessions, panes are considered sleeping
+        XCTAssertTrue(state.isTabSleeping(activeTab))
+        XCTAssertTrue(state.isTabSleeping(bgTab))
+        XCTAssertTrue(state.isPaneSleeping("p-bg"))
+
+        // Auto-sleep must not trigger when no live sessions exist or timeout is 0
+        XCTAssertFalse(state.canAutoSleepTab(bgTab, workspaceId: ws.id))
+        state.settings.tabSleepTimeoutMinutes = 0
+        XCTAssertFalse(state.canAutoSleepTab(activeTab, workspaceId: ws.id))
+    }
 }

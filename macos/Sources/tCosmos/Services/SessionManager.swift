@@ -38,7 +38,7 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     private var commandStartedAt: Date?
     private var lastCommandExecutedAt: Date = .distantPast
     private var oscConfirmedCwd: Bool = false
-    private var serverListeningHint: Bool = false
+    public private(set) var serverListeningHint: Bool = false
     private var decayTimer: Timer?
     private var lastGitCheckAt: Date = .distantPast
     private var lastGitCheckedPath: String = ""

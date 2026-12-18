@@ -404,3 +404,139 @@ describe("OSC 9;4 progress parsing and pane zoom", () => {
     expect(afterRunning).toBeLessThan(afterTyping);
   });
 });
+
+describe("tab sleep and wake lifecycle", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(ipc, "workspacesSave").mockResolvedValue();
+    vi.spyOn(ipc, "sessionsClose").mockResolvedValue();
+  });
+
+  it("auto-sleeps only idle unfocused tabs past timeout while sparing active and busy tabs", async () => {
+    const now = 1_000_000_000;
+    const stale = now - 20 * 60_000;
+    const recent = now - 2 * 60_000;
+
+    useAppStore.setState({
+      activeWorkspaceId: "ws-1",
+      focusedPaneId: "p-active",
+      settings: {
+        ...useAppStore.getState().settings,
+        tabSleepTimeoutMinutes: 15,
+      },
+      workspaces: [
+        {
+          id: "ws-1",
+          name: "Main",
+          activeTabId: "t-active",
+          updatedAt: new Date(now).toISOString(),
+          tabs: [
+            {
+              tabId: "t-active",
+              title: "Active",
+              pinned: false,
+              layout: { type: "terminal", paneId: "p-active", profileId: "ps7" },
+            },
+            {
+              tabId: "t-idle-stale",
+              title: "Idle Stale",
+              pinned: false,
+              layout: { type: "terminal", paneId: "p-idle-stale", profileId: "ps7" },
+            },
+            {
+              tabId: "t-idle-recent",
+              title: "Idle Recent",
+              pinned: false,
+              layout: { type: "terminal", paneId: "p-idle-recent", profileId: "ps7" },
+            },
+            {
+              tabId: "t-busy-cmd",
+              title: "Busy Command",
+              pinned: false,
+              layout: { type: "terminal", paneId: "p-busy-cmd", profileId: "ps7" },
+            },
+            {
+              tabId: "t-busy-port",
+              title: "Busy Server",
+              pinned: false,
+              layout: { type: "terminal", paneId: "p-busy-port", profileId: "ps7" },
+            },
+          ],
+        },
+      ],
+      tabLastActiveAt: {
+        "t-active": stale,
+        "t-idle-stale": stale,
+        "t-idle-recent": recent,
+        "t-busy-cmd": stale,
+        "t-busy-port": stale,
+      },
+      panes: {
+        "p-active": makePaneRuntime("p-active", "s-active"),
+        "p-idle-stale": {
+          ...makePaneRuntime("p-idle-stale", "s-idle-stale"),
+          cwd: {
+            directory: { kind: "windowsPath", path: "C:\\src\\project-a" },
+            source: "osc7",
+            confidence: "confirmed",
+            updatedAt: new Date(now).toISOString(),
+          },
+        },
+        "p-idle-recent": makePaneRuntime("p-idle-recent", "s-idle-recent"),
+        "p-busy-cmd": {
+          ...makePaneRuntime("p-busy-cmd", "s-busy-cmd"),
+          commandRunning: true,
+        },
+        "p-busy-port": {
+          ...makePaneRuntime("p-busy-port", "s-busy-port"),
+          listeningPorts: [3000],
+        },
+      },
+    });
+
+    await useAppStore.getState().sleepIdleTabsIfNeeded(now);
+
+    const state = useAppStore.getState();
+    expect(ipc.sessionsClose).toHaveBeenCalledTimes(1);
+    expect(ipc.sessionsClose).toHaveBeenCalledWith("s-idle-stale", "graceful");
+
+    expect(state.panes["p-idle-stale"].isSleeping).toBe(true);
+    expect(state.panes["p-idle-stale"].sessionId).toBeNull();
+    // Live CWD preserved into layout before sleeping
+    const sleptTab = state.workspaces[0].tabs.find((t) => t.tabId === "t-idle-stale")!;
+    expect(sleptTab.layout.type === "terminal" && sleptTab.layout.cwd).toBe("C:\\src\\project-a");
+
+    // Active, recent, and busy tabs stay awake
+    expect(state.panes["p-active"].isSleeping).toBeFalsy();
+    expect(state.panes["p-idle-recent"].isSleeping).toBeFalsy();
+    expect(state.panes["p-busy-cmd"].isSleeping).toBeFalsy();
+    expect(state.panes["p-busy-port"].isSleeping).toBeFalsy();
+
+    // Selecting a sleeping tab wakes it immediately
+    state.selectTab("t-idle-stale");
+    expect(useAppStore.getState().panes["p-idle-stale"].isSleeping).toBe(false);
+  });
+});
+
+function makePaneRuntime(paneId: string, sessionId: string) {
+  return {
+    paneId,
+    sessionId,
+    profileId: "ps7",
+    profileName: "PowerShell",
+    shell: "powerShell7" as const,
+    executable: "pwsh.exe",
+    pid: 1234,
+    state: "running" as const,
+    envMode: "inherit" as const,
+    cwd: null,
+    jobCleanup: "notApplicable" as const,
+    exitCode: null,
+    warnings: [],
+    failureReport: null,
+    unreadActivity: false,
+    dynamicTitle: null,
+    theme: null,
+    isSleeping: false,
+  };
+}

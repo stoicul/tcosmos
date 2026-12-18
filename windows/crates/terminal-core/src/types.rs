@@ -477,6 +477,10 @@ fn default_separate_terminal_history() -> bool {
     true
 }
 
+fn default_tab_sleep_timeout_minutes() -> u32 {
+    15
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SubprocessInfo {
@@ -522,6 +526,8 @@ pub struct AppSettings {
     pub shell_integration_enabled: bool,
     #[serde(default = "default_separate_terminal_history")]
     pub separate_terminal_history: bool,
+    #[serde(default = "default_tab_sleep_timeout_minutes")]
+    pub tab_sleep_timeout_minutes: u32,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -548,6 +554,7 @@ impl Default for AppSettings {
             backdrop_effect: "none".to_string(),
             shell_integration_enabled: true,
             separate_terminal_history: true,
+            tab_sleep_timeout_minutes: 15,
             extra: BTreeMap::new(),
         }
     }

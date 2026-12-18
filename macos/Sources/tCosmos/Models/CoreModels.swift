@@ -702,6 +702,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var ambientEffect: AmbientEffect
     public var ambientEffectIntensity: Double
     public var defaultClosePolicy: ClosePolicy
+    public var tabSleepTimeoutMinutes: Int
 
     public var isTerminalTranslucent: Bool {
         backdropEffect != .none || terminalOpacity < 0.99 || translucentChrome
@@ -731,7 +732,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         terminalOpacity: Double = 0.88,
         ambientEffect: AmbientEffect = .none,
         ambientEffectIntensity: Double = 0.55,
-        defaultClosePolicy: ClosePolicy = .confirmIfActive
+        defaultClosePolicy: ClosePolicy = .confirmIfActive,
+        tabSleepTimeoutMinutes: Int = 15
     ) {
         self.schemaVersion = schemaVersion
         self.themeId = themeId
@@ -757,6 +759,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.ambientEffect = ambientEffect
         self.ambientEffectIntensity = ambientEffectIntensity
         self.defaultClosePolicy = defaultClosePolicy
+        self.tabSleepTimeoutMinutes = tabSleepTimeoutMinutes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -764,7 +767,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case cursorStyle, cursorBlink, copyOnSelect, confirmMultilinePaste, optionAsMeta
         case restoreWorkspaceOnStart, showSidebar, showShellSyntaxHints, shellIntegrationEnabled, separateTerminalHistory
         case showTabActivityIndicators, showMenuBarItem, backdropEffect, translucentWindow, translucentChrome
-        case terminalOpacity, ambientEffect, ambientEffectIntensity, defaultClosePolicy
+        case terminalOpacity, ambientEffect, ambientEffectIntensity, defaultClosePolicy, tabSleepTimeoutMinutes
     }
 
     public init(from decoder: Decoder) throws {
@@ -799,6 +802,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         ambientEffect = try c.decodeIfPresent(AmbientEffect.self, forKey: .ambientEffect) ?? .none
         ambientEffectIntensity = try c.decodeIfPresent(Double.self, forKey: .ambientEffectIntensity) ?? 0.55
         defaultClosePolicy = try c.decodeIfPresent(ClosePolicy.self, forKey: .defaultClosePolicy) ?? .confirmIfActive
+        tabSleepTimeoutMinutes = max(0, try c.decodeIfPresent(Int.self, forKey: .tabSleepTimeoutMinutes) ?? 15)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -827,6 +831,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(ambientEffect, forKey: .ambientEffect)
         try c.encode(ambientEffectIntensity, forKey: .ambientEffectIntensity)
         try c.encode(defaultClosePolicy, forKey: .defaultClosePolicy)
+        try c.encode(tabSleepTimeoutMinutes, forKey: .tabSleepTimeoutMinutes)
     }
 }
 

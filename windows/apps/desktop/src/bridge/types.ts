@@ -385,6 +385,7 @@ export interface AppSettings {
   ambientEffectIntensity?: number;
   shellIntegrationEnabled: boolean;
   separateTerminalHistory: boolean;
+  tabSleepTimeoutMinutes: number;
 }
 
 export interface SubprocessInfo {

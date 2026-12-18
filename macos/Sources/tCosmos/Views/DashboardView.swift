@@ -55,7 +55,7 @@ public struct DashboardView: View {
             }
 
             VStack(spacing: 0) {
-                if !appState.focusMode && !appState.settings.showSidebar {
+                if !appState.focusMode {
                     TabBarView(appState: appState)
                     Rectangle()
                         .fill(CosmosUI.border)
@@ -66,13 +66,13 @@ public struct DashboardView: View {
                     if !appState.focusMode {
                         if appState.settings.showSidebar {
                             SidebarView(appState: appState)
-                                .frame(width: 240)
+                                .frame(width: 252)
                             Rectangle()
                                 .fill(CosmosUI.border)
                                 .frame(width: 1)
                         } else {
                             CollapsedSidebarRail(appState: appState)
-                                .frame(width: 42)
+                                .frame(width: 48)
                             Rectangle()
                                 .fill(CosmosUI.border)
                                 .frame(width: 1)
@@ -80,13 +80,6 @@ public struct DashboardView: View {
                     }
 
                     VStack(spacing: 0) {
-                        if !appState.focusMode && appState.settings.showSidebar {
-                            TabBarView(appState: appState)
-                            Rectangle()
-                                .fill(CosmosUI.border)
-                                .frame(height: 1)
-                        }
-
                         if appState.settings.showShellSyntaxHints && !appState.bannerDismissed && !appState.focusMode,
                            let session = appState.focusedSession {
                             HStack(spacing: 8) {
@@ -473,14 +466,12 @@ public struct SidebarView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Aligned 38px top header leaving room on the left for macOS traffic lights
-            HStack(spacing: 8) {
-                Spacer().frame(width: 72)
-                AppLogoView(size: 18)
-                Text("tCosmos")
-                    .font(.system(size: 12.5, weight: .bold))
+            HStack(spacing: 6) {
+                Text("Terminal Cosmos")
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(CosmosUI.textPrimary)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 CosmosIconButton(systemImage: "magnifyingglass", help: "Command Palette (Cmd+Shift+P)", size: 11.5, boxSize: 22) {
                     appState.activeSheet = .commandPalette
                 }
@@ -488,8 +479,8 @@ public struct SidebarView: View {
                     appState.toggleSidebar()
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 38)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
 
             Rectangle()
                 .fill(CosmosUI.border)
@@ -888,11 +879,15 @@ public struct TabBarView: View {
     @State private var contextMenuTabId: String?
 
     public var body: some View {
-        HStack(spacing: 6) {
-            // Leave full clearance for macOS traffic lights when the left sidebar is collapsed
-            if !appState.settings.showSidebar {
-                Spacer().frame(width: 78)
-            }
+        HStack(alignment: .center, spacing: 11) {
+            AppLogoView(size: 26)
+                .contentShape(Rectangle())
+                .cosmosTooltip("Terminal Cosmos", placement: .bottom)
+                .padding(.leading, 11)
+
+            Rectangle()
+                .fill(CosmosUI.border)
+                .frame(width: 1, height: 22)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
@@ -934,8 +929,9 @@ public struct TabBarView: View {
                     }
                     .padding(.leading, 2)
                 }
-                .padding(.horizontal, 6)
+                .padding(.trailing, 4)
             }
+            .frame(height: 30)
 
             Spacer(minLength: 4)
 
@@ -986,9 +982,9 @@ public struct TabBarView: View {
                     appState.focusMode.toggle()
                 }
             }
-            .padding(.trailing, 8)
+            .padding(.trailing, 10)
         }
-        .frame(height: 38)
+        .frame(height: 44)
         .background(
             CosmosUI.chromeSurface(
                 translucent: appState.settings.translucentChrome,
@@ -1116,11 +1112,13 @@ private struct TabItemChip: View {
     private var paneIds: [String] { tab.layout.allPaneIds }
 
     var body: some View {
+        let isSleeping = appState.isTabSleeping(tab)
         if let primarySession = paneIds.compactMap({ appState.sessions[$0] }).first {
             TabItemChipContent(
                 tab: tab,
                 index: index,
                 isActive: isActive,
+                isSleeping: isSleeping,
                 appState: appState,
                 primarySession: primarySession,
                 renamingTabId: $renamingTabId,
@@ -1133,6 +1131,7 @@ private struct TabItemChip: View {
                 tab: tab,
                 index: index,
                 isActive: isActive,
+                isSleeping: isSleeping,
                 appState: appState,
                 renamingTabId: $renamingTabId,
                 renameDraft: $renameDraft,
@@ -1147,6 +1146,7 @@ private struct TabItemChipFallback: View {
     let tab: WorkspaceTab
     let index: Int
     let isActive: Bool
+    let isSleeping: Bool
     @ObservedObject var appState: AppState
     @Binding var renamingTabId: String?
     @Binding var renameDraft: String
@@ -1170,6 +1170,7 @@ private struct TabItemChipFallback: View {
             tab: tab,
             index: index,
             isActive: isActive,
+            isSleeping: isSleeping,
             appState: appState,
             displayTitle: displayTitle,
             fullPath: firstPanePath,
@@ -1189,6 +1190,7 @@ private struct TabItemChipContent: View {
     let tab: WorkspaceTab
     let index: Int
     let isActive: Bool
+    let isSleeping: Bool
     @ObservedObject var appState: AppState
     @ObservedObject var primarySession: LiveTerminalSession
     @Binding var renamingTabId: String?
@@ -1260,6 +1262,7 @@ private struct TabItemChipContent: View {
             tab: tab,
             index: index,
             isActive: isActive,
+            isSleeping: isSleeping,
             appState: appState,
             displayTitle: displayTitle,
             fullPath: primarySession.cwd.path,
@@ -1283,6 +1286,7 @@ private struct TabItemChipBody: View {
     let tab: WorkspaceTab
     let index: Int
     let isActive: Bool
+    var isSleeping: Bool = false
     @ObservedObject var appState: AppState
     let displayTitle: String
     let fullPath: String?
@@ -1318,6 +1322,9 @@ private struct TabItemChipBody: View {
         if let fullPath, !fullPath.isEmpty {
             lines.append(fullPath)
         }
+        if isSleeping {
+            lines.append("Sleeping to save memory & CPU (click to wake)")
+        }
         if let activitySummary, !activitySummary.isEmpty {
             lines.append("\(activityKind.label): \(activitySummary)")
         }
@@ -1350,11 +1357,17 @@ private struct TabItemChipBody: View {
 
         HStack(spacing: 6) {
             HStack(spacing: 6) {
-                TabActivityIconView(
-                    kind: activityKind,
-                    accentColor: accentColor,
-                    activityLevel: glowIntensity
-                )
+                if isSleeping {
+                    Image(systemName: "moon.zzz.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(hex: 0x94A3B8))
+                } else {
+                    TabActivityIconView(
+                        kind: activityKind,
+                        accentColor: accentColor,
+                        activityLevel: glowIntensity
+                    )
+                }
 
                 if tab.pinned {
                     Image(systemName: "pin.fill")
@@ -1392,7 +1405,11 @@ private struct TabItemChipBody: View {
                 } else {
                     Text(displayTitle)
                         .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                        .foregroundColor(isActive ? CosmosUI.textPrimary : (hovered ? CosmosUI.textPrimary : CosmosUI.textSecondary))
+                        .foregroundColor(
+                            isActive
+                                ? CosmosUI.textPrimary
+                                : (hovered ? CosmosUI.textPrimary : (isSleeping ? CosmosUI.textMuted : CosmosUI.textSecondary))
+                        )
                         .lineLimit(1)
                 }
             }
@@ -1530,6 +1547,15 @@ private struct TabItemChipBody: View {
             }
             Button("Duplicate Tab") {
                 appState.duplicateTab(tab.tabId)
+            }
+            if isSleeping {
+                Button("Wake Tab") {
+                    appState.wakeTab(tab.tabId)
+                }
+            } else {
+                Button("Sleep Tab (Save Memory)") {
+                    appState.sleepTab(tab.tabId)
+                }
             }
             Divider()
             Menu("Color Theme (This Tab)") {
@@ -1682,6 +1708,15 @@ private struct TabOptionsPopoverView: View {
                 Button("Split Down") {
                     if let pid = tab.layout.allPaneIds.first {
                         appState.splitPane(pid, direction: .vertical)
+                    }
+                    onClosePopover()
+                }
+                .buttonStyle(CosmosSecondaryButtonStyle())
+                Button(appState.isTabSleeping(tab) ? "Wake Tab" : "Sleep Tab") {
+                    if appState.isTabSleeping(tab) {
+                        appState.wakeTab(tab.tabId)
+                    } else {
+                        appState.sleepTab(tab.tabId)
                     }
                     onClosePopover()
                 }

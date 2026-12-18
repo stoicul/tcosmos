@@ -1125,6 +1125,17 @@ public struct SettingsSheetView: View {
                             .labelsHidden()
                         }
 
+                        LabeledField(label: "Sleep Idle Unfocused Tabs") {
+                            Picker("Sleep Idle Unfocused Tabs", selection: $draft.tabSleepTimeoutMinutes) {
+                                Text("Off (Never auto-sleep)").tag(0)
+                                Text("After 5 minutes").tag(5)
+                                Text("After 15 minutes (Recommended)").tag(15)
+                                Text("After 30 minutes").tag(30)
+                                Text("After 1 hour").tag(60)
+                            }
+                            .labelsHidden()
+                        }
+
                         Toggle("Confirm before pasting multi-line text (never appends Enter automatically)", isOn: $draft.confirmMultilinePaste)
                         Toggle("Copy selection to clipboard automatically", isOn: $draft.copyOnSelect)
                         Toggle("Option key acts as Meta (Esc+)", isOn: $draft.optionAsMeta)
@@ -1285,6 +1296,23 @@ public struct CommandPaletteSheetView: View {
         var items: [CommandItem] = [
             CommandItem(category: "Tab", title: "New Tab", subtitle: "Open default shell in new tab", shortcut: "⌘T") { appState.openNewTab() },
             CommandItem(category: "Tab", title: "Duplicate Active Tab", subtitle: "Clone split layout and live folders", shortcut: "⌘⇧T") { appState.duplicateActiveTab() },
+            CommandItem(
+                category: "Tab",
+                title: appState.activeTab.map { appState.isTabSleeping($0) } == true ? "Wake Active Tab" : "Sleep Active Tab",
+                subtitle: "Release or restore shell process & buffer to save memory",
+                shortcut: nil
+            ) {
+                if let tab = appState.activeTab {
+                    if appState.isTabSleeping(tab) {
+                        appState.wakeTab(tab.tabId)
+                    } else {
+                        appState.sleepTab(tab.tabId)
+                    }
+                }
+            },
+            CommandItem(category: "Tab", title: "Sleep All Idle Background Tabs", subtitle: "Hibernate unfocused tabs at an empty shell prompt", shortcut: nil) {
+                appState.sleepInactiveTabs()
+            },
             CommandItem(category: "Layout", title: "Split Right", subtitle: "Split focused pane horizontally", shortcut: "⌘D") { appState.splitFocusedPane(direction: .horizontal) },
             CommandItem(category: "Layout", title: "Split Down", subtitle: "Split focused pane vertically", shortcut: "⌘⇧D") { appState.splitFocusedPane(direction: .vertical) },
             CommandItem(category: "Layout", title: "Focus Next Pane", subtitle: "Cycle focus across split panes", shortcut: "⌘]") { appState.focusNextPane(forward: true) },

@@ -79,8 +79,10 @@ public final class AppState: ObservableObject {
     private var cwdTimer: Timer?
     private var processTimer: Timer?
     private var processPollTick: UInt64 = 0
+    private var sleepTimer: Timer?
     private var updateTimer: Timer?
     private var updateTask: Task<Void, Never>?
+    public var tabLastActiveAt: [String: Date] = [:]
     public var onSettingsChanged: ((AppSettings) -> Void)?
 
     public init() {
@@ -107,6 +109,13 @@ public final class AppState: ObservableObject {
             persistWorkspaces()
         }
 
+        let now = Date()
+        for ws in workspaces {
+            for t in ws.tabs {
+                tabLastActiveAt[t.tabId] = now
+            }
+        }
+
         if let tab = activeTab {
             focusedPaneId = tab.layout.allPaneIds.first
             ensureSessionsStarted(for: tab.layout)
@@ -124,6 +133,13 @@ public final class AppState: ObservableObject {
         processTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshAllForegroundProcesses()
+            }
+        }
+
+        sleepTimer?.invalidate()
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sleepIdleTabsIfNeeded()
             }
         }
 
@@ -300,6 +316,7 @@ public final class AppState: ObservableObject {
         workspaces[wsIdx].tabs.append(tab)
         workspaces[wsIdx].activeTabId = tab.tabId
         workspaces[wsIdx].updatedAt = Date()
+        tabLastActiveAt[tab.tabId] = Date()
         focusedPaneId = paneConfig.paneId
         persistWorkspaces()
         startSession(for: paneConfig)
@@ -308,6 +325,7 @@ public final class AppState: ObservableObject {
     public func selectTab(_ tabId: String) {
         guard let wsIdx = workspaces.firstIndex(where: { $0.id == activeWorkspaceId }) else { return }
         workspaces[wsIdx].activeTabId = tabId
+        tabLastActiveAt[tabId] = Date()
         if let tab = workspaces[wsIdx].tabs.first(where: { $0.tabId == tabId }) {
             for pid in tab.layout.allPaneIds {
                 sessions[pid]?.unreadActivity = false
@@ -350,6 +368,7 @@ public final class AppState: ObservableObject {
         workspaces[wsIdx].tabs.append(clonedTab)
         workspaces[wsIdx].activeTabId = clonedTab.tabId
         workspaces[wsIdx].updatedAt = Date()
+        tabLastActiveAt[clonedTab.tabId] = Date()
         focusedPaneId = clonedLayout.allPaneIds.first
         persistWorkspaces()
         ensureSessionsStarted(for: clonedLayout)
@@ -399,6 +418,7 @@ public final class AppState: ObservableObject {
         let tabId = workspaces[wsIdx].tabs[tabIdx].tabId
         zoomedPaneByTabId.removeValue(forKey: tabId)
         workspaces[wsIdx].updatedAt = Date()
+        tabLastActiveAt[tabId] = Date()
         focusedPaneId = newPane.paneId
         persistWorkspaces()
         startSession(for: newPane)
@@ -572,6 +592,7 @@ public final class AppState: ObservableObject {
         }
         zoomedPaneByTabId.removeValue(forKey: tabId)
         broadcastPaneIdsByTabId.removeValue(forKey: tabId)
+        tabLastActiveAt.removeValue(forKey: tabId)
         workspaces[wsIdx].tabs.removeAll { $0.tabId == tabId }
         if workspaces[wsIdx].tabs.isEmpty {
             openNewTab()
@@ -690,6 +711,7 @@ public final class AppState: ObservableObject {
     public func selectWorkspace(_ workspaceId: String) {
         activeWorkspaceId = workspaceId
         if let tab = activeTab {
+            tabLastActiveAt[tab.tabId] = Date()
             focusedPaneId = tab.layout.allPaneIds.first
             ensureSessionsStarted(for: tab.layout)
         }
@@ -703,6 +725,7 @@ public final class AppState: ObservableObject {
         }
         activeWorkspaceId = workspaceId
         workspaces[wsIdx].activeTabId = tabId
+        tabLastActiveAt[tabId] = Date()
         ensureSessionsStarted(for: tab.layout)
         focusedPaneId = tab.layout.allPaneIds.contains(paneId) ? paneId : tab.layout.allPaneIds.first
         persistWorkspaces()
@@ -728,6 +751,7 @@ public final class AppState: ObservableObject {
         )
         workspaces.append(ws)
         activeWorkspaceId = ws.id
+        tabLastActiveAt[tab.tabId] = Date()
         focusedPaneId = pane.paneId
         persistWorkspaces()
         startSession(for: pane)
@@ -754,6 +778,7 @@ public final class AppState: ObservableObject {
               let idx = workspaces.firstIndex(where: { $0.id == workspaceId }) else { return }
         let removed = workspaces.remove(at: idx)
         for tab in removed.tabs {
+            tabLastActiveAt.removeValue(forKey: tab.tabId)
             for pid in tab.layout.allPaneIds {
                 sessions.removeValue(forKey: pid)?.close(force: false)
                 ShellIntegrationService.removeHistoryFiles(forPaneId: pid)
@@ -787,6 +812,7 @@ public final class AppState: ObservableObject {
         }
         sessions[paneId]?.close(force: true)
         sessions.removeValue(forKey: paneId)
+        markTabActive(containingPaneId: paneId)
         startSession(for: config, recoveryMode: mode)
     }
 
@@ -801,6 +827,7 @@ public final class AppState: ObservableObject {
         }
         sessions[paneId]?.close(force: true)
         sessions.removeValue(forKey: paneId)
+        markTabActive(containingPaneId: paneId)
         startSession(for: config, recoveryMode: nil)
     }
 
@@ -949,6 +976,7 @@ public final class AppState: ObservableObject {
 
     public func sendInputData(_ data: Data, fromPaneId paneId: String) {
         guard !data.isEmpty else { return }
+        markTabActive(containingPaneId: paneId)
         let targets = broadcastTargets(fromPaneId: paneId)
         for targetId in targets {
             sessions[targetId]?.write(data: data)
@@ -1024,6 +1052,8 @@ public final class AppState: ObservableObject {
     }
 
     public func shutdownAllSessions() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
         for session in sessions.values {
             session.close(force: false)
         }
@@ -1108,6 +1138,7 @@ public final class AppState: ObservableObject {
             }
             session.onOutputReceived = { [weak self, weak session] in
                 guard let self, let session else { return }
+                self.markTabActive(containingPaneId: config.paneId)
                 let isInActiveTab = self.activeTab?.layout.allPaneIds.contains(config.paneId) ?? false
                 if !isInActiveTab {
                     session.unreadActivity = true
@@ -1224,6 +1255,166 @@ public final class AppState: ObservableObject {
                 session.refreshGitStatus()
             } else if session.commandRunning || !session.subprocesses.isEmpty {
                 session.refreshSubprocesses()
+            }
+        }
+    }
+
+    // MARK: - Tab Sleep / Hibernate
+
+    public func isTabSleeping(_ tab: WorkspaceTab) -> Bool {
+        let paneIds = tab.layout.allPaneIds
+        return !paneIds.isEmpty && paneIds.allSatisfy { sessions[$0] == nil }
+    }
+
+    public func isPaneSleeping(_ paneId: String) -> Bool {
+        guard sessions[paneId] == nil else { return false }
+        return workspaces.contains { ws in
+            ws.tabs.contains { $0.layout.allPaneIds.contains(paneId) }
+        }
+    }
+
+    private func markTabActive(tabId: String, at date: Date = Date()) {
+        tabLastActiveAt[tabId] = date
+    }
+
+    private func markTabActive(containingPaneId paneId: String, at date: Date = Date()) {
+        for ws in workspaces {
+            if let tab = ws.tabs.first(where: { $0.layout.allPaneIds.contains(paneId) }) {
+                tabLastActiveAt[tab.tabId] = date
+                return
+            }
+        }
+    }
+
+    public func isTabIdleAndSafeToSleep(_ tab: WorkspaceTab) -> Bool {
+        let paneIds = tab.layout.allPaneIds
+        guard !paneIds.isEmpty else { return false }
+        let liveSessions = paneIds.compactMap { sessions[$0] }
+        guard !liveSessions.isEmpty else { return false }
+
+        for session in liveSessions {
+            if session.state == .starting || session.state == .failed {
+                return false
+            }
+            if session.commandRunning
+                || !session.subprocesses.isEmpty
+                || !session.listeningPorts.isEmpty
+                || session.serverListeningHint
+                || session.activityKind != .idle {
+                return false
+            }
+            if let progress = session.progress, progress.kind != .hidden {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func canAutoSleepTab(_ tab: WorkspaceTab, workspaceId: String, now: Date = Date()) -> Bool {
+        let timeoutMinutes = settings.tabSleepTimeoutMinutes
+        guard timeoutMinutes > 0 else { return false }
+        if workspaceId == activeWorkspaceId && tab.tabId == activeTab?.tabId {
+            return false
+        }
+        guard isTabIdleAndSafeToSleep(tab) else { return false }
+        let lastActive = tabLastActiveAt[tab.tabId] ?? now
+        return now.timeIntervalSince(lastActive) >= TimeInterval(timeoutMinutes * 60)
+    }
+
+    public func sleepTab(_ tabId: String, inWorkspaceId workspaceId: String? = nil) {
+        let targetWsId = workspaceId ?? activeWorkspaceId
+        guard let wsIdx = workspaces.firstIndex(where: { $0.id == targetWsId }),
+              let tabIdx = workspaces[wsIdx].tabs.firstIndex(where: { $0.tabId == tabId }) else {
+            return
+        }
+        let tab = workspaces[wsIdx].tabs[tabIdx]
+        var updatedLayout = tab.layout
+        var closedCount = 0
+
+        for pid in tab.layout.allPaneIds {
+            if let session = sessions.removeValue(forKey: pid) {
+                if session.state == .running {
+                    session.refreshLiveCwd()
+                }
+                let latestCwd = session.cwd.path
+                if !latestCwd.isEmpty {
+                    updatedLayout = updatedLayout.updatingPane(pid) { pane in
+                        pane.cwd = latestCwd
+                    }
+                }
+                session.close(force: false)
+                closedCount += 1
+            }
+        }
+
+        workspaces[wsIdx].tabs[tabIdx].layout = updatedLayout
+        if closedCount > 0 {
+            persistWorkspaces()
+            recordDiagnostic(
+                category: "TabSleep",
+                level: .info,
+                message: "Put tab \"\(tab.title)\" to sleep (\(closedCount) session(s) released)"
+            )
+        }
+    }
+
+    public func wakeTab(_ tabId: String, inWorkspaceId workspaceId: String? = nil) {
+        let targetWsId = workspaceId ?? activeWorkspaceId
+        guard let wsIdx = workspaces.firstIndex(where: { $0.id == targetWsId }),
+              let tab = workspaces[wsIdx].tabs.first(where: { $0.tabId == tabId }) else {
+            return
+        }
+        tabLastActiveAt[tabId] = Date()
+        if targetWsId == activeWorkspaceId {
+            workspaces[wsIdx].activeTabId = tabId
+            if let first = tab.layout.allPaneIds.first,
+               focusedPaneId == nil || !tab.layout.allPaneIds.contains(focusedPaneId ?? "") {
+                focusedPaneId = first
+            }
+        }
+        ensureSessionsStarted(for: tab.layout)
+        persistWorkspaces()
+    }
+
+    public func wakeTab(containingPaneId paneId: String) {
+        for ws in workspaces {
+            if let tab = ws.tabs.first(where: { $0.layout.allPaneIds.contains(paneId) }) {
+                wakeTab(tab.tabId, inWorkspaceId: ws.id)
+                focusedPaneId = paneId
+                return
+            }
+        }
+    }
+
+    public func sleepInactiveTabs() {
+        var sleptCount = 0
+        for ws in workspaces {
+            for tab in ws.tabs {
+                if ws.id == activeWorkspaceId && tab.tabId == activeTab?.tabId {
+                    continue
+                }
+                if isTabIdleAndSafeToSleep(tab) {
+                    sleepTab(tab.tabId, inWorkspaceId: ws.id)
+                    sleptCount += 1
+                }
+            }
+        }
+        if sleptCount > 0 {
+            recordDiagnostic(
+                category: "TabSleep",
+                level: .info,
+                message: "Slept \(sleptCount) idle background tab(s)"
+            )
+        }
+    }
+
+    public func sleepIdleTabsIfNeeded(now: Date = Date()) {
+        guard settings.tabSleepTimeoutMinutes > 0 else { return }
+        for ws in workspaces {
+            for tab in ws.tabs {
+                if canAutoSleepTab(tab, workspaceId: ws.id, now: now) {
+                    sleepTab(tab.tabId, inWorkspaceId: ws.id)
+                }
             }
         }
     }

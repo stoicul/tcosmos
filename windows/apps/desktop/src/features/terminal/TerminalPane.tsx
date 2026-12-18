@@ -12,6 +12,7 @@ import {
   Link2,
   Maximize2,
   Minimize2,
+  Moon,
   Palette,
   Radio,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
   Terminal,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { shellShortBadge } from "../../bridge/types";
 import { useAppStore } from "../../stores/appStore";
@@ -58,6 +60,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
   const setPaneTextColor = useAppStore((s) => s.setPaneTextColor);
   const togglePaneZoom = useAppStore((s) => s.togglePaneZoom);
   const togglePaneBroadcast = useAppStore((s) => s.togglePaneBroadcast);
+  const wakeTabForPane = useAppStore((s) => s.wakeTabForPane);
   const workspaces = useAppStore((s) => s.workspaces);
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
   const zoomedPaneByTabId = useAppStore((s) => s.zoomedPaneByTabId);
@@ -107,7 +110,13 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
   const activeTextColor = pane?.textColor ?? null;
   const themePreset = getThemePreset(activeThemeId ?? settings.theme);
 
+  const isPaneSleeping = Boolean(pane?.isSleeping);
+
   useEffect(() => {
+    if (isPaneSleeping) {
+      startedRef.current = false;
+      return;
+    }
     if (!hostRef.current) return;
     terminalRegistry.ensure(
       paneId,
@@ -148,7 +157,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
       unsubscribeBlocks();
       unsubscribeLinks();
     };
-  }, [paneId]);
+  }, [paneId, isPaneSleeping]);
 
   useEffect(() => {
     terminalRegistry.applyPaneTheme(paneId, activeThemeId, settings);
@@ -612,7 +621,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
 
       <div
         className="xterm-stage"
-        style={{ display: pane?.failureReport ? "none" : "flex" }}
+        style={{ display: pane?.failureReport || isPaneSleeping ? "none" : "flex" }}
         onMouseLeave={() => setHoveredRailId(null)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -1021,6 +1030,29 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
           </div>,
           document.body,
         )}
+
+      {isPaneSleeping && (
+        <div className="sleeping-pane-state">
+          <Moon size={28} color="var(--text-secondary)" />
+          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-primary)" }}>
+            Terminal is sleeping
+          </div>
+          {pane?.cwd?.directory.kind === "windowsPath" && (
+            <div className="mono sleeping-pane-cwd">{pane.cwd.directory.path}</div>
+          )}
+          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+            Shell process stopped to save memory and CPU.
+          </div>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => wakeTabForPane(paneId)}
+          >
+            <Zap size={13} />
+            <span>Wake Terminal</span>
+          </button>
+        </div>
+      )}
 
       {pane?.failureReport && <LaunchFailurePanel paneId={paneId} report={pane.failureReport} />}
 

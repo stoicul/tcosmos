@@ -37,13 +37,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 1320, height: 840),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
-            window.title = "tCosmos — macOS Terminal Manager"
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
+            window.title = "Terminal Cosmos"
             window.minSize = NSSize(width: 900, height: 560)
             window.isReleasedWhenClosed = false
             window.isOpaque = false
@@ -75,7 +73,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if let button = item.button {
             button.image = createMenuBarLogoImage()
             button.title = ""
-            button.toolTip = "tCosmos: macOS Terminal Manager"
+            button.toolTip = "Terminal Cosmos"
             button.action = #selector(togglePopover)
             button.target = self
         }

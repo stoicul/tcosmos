@@ -41,6 +41,7 @@ export const App: React.FC = () => {
   const dismissFirstRunHint = useAppStore((s) => s.dismissFirstRunHint);
   const syncLiveCwdsAndPersist = useAppStore((s) => s.syncLiveCwdsAndPersist);
   const syncSubprocesses = useAppStore((s) => s.syncSubprocesses);
+  const sleepIdleTabsIfNeeded = useAppStore((s) => s.sleepIdleTabsIfNeeded);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
 
   useEffect(() => {
@@ -75,6 +76,10 @@ export const App: React.FC = () => {
       void syncSubprocesses();
     }, 750);
 
+    const sleepTimer = window.setInterval(() => {
+      void sleepIdleTabsIfNeeded();
+    }, 30_000);
+
     let unlisten: (() => void) | undefined;
     let closing = false;
     void getCurrentWindow()
@@ -96,9 +101,10 @@ export const App: React.FC = () => {
     return () => {
       window.clearInterval(timer);
       window.clearInterval(subprocTimer);
+      window.clearInterval(sleepTimer);
       if (unlisten) unlisten();
     };
-  }, [syncLiveCwdsAndPersist, syncSubprocesses]);
+  }, [syncLiveCwdsAndPersist, syncSubprocesses, sleepIdleTabsIfNeeded]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -155,11 +161,12 @@ export const App: React.FC = () => {
       className={`app-shell ${isTerminalTranslucent ? "translucent-terminal" : ""} ${isChromeTranslucent ? "translucent-chrome" : ""}`}
       style={{ "--chrome-alpha": chromeAlpha.toFixed(2) } as React.CSSProperties}
     >
+      {!focusMode && <TabBar />}
+
       <div className="main-body">
         {!focusMode && <Sidebar />}
 
         <main className="workspace-area">
-          {!focusMode && <TabBar />}
           {settings.showShellSyntaxHints && !firstRunHintDismissed && focusedPane && !focusMode && (
             <div className="syntax-banner">
               <span>

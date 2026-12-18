@@ -11,6 +11,7 @@ import {
   Loader2,
   Maximize2,
   Minus,
+  Moon,
   Pin,
   Plus,
   Radio,
@@ -18,6 +19,7 @@ import {
   Settings,
   Sliders,
   X,
+  Zap,
 } from "lucide-react";
 import { shellShortBadge, type BackdropEffect } from "../bridge/types";
 import { OscProgressBar } from "../features/terminal/OscProgressBar";
@@ -25,6 +27,7 @@ import { formatProgressBadge, mostProminentProgress } from "../features/terminal
 import { getThemePreset, TERMINAL_THEME_LIST } from "../features/terminal/terminalRegistry";
 import { collectPaneIds, findPaneLeaf } from "../features/workspaces/layoutTree";
 import { folderNameFromPath, useAppStore } from "../stores/appStore";
+import { AppLogo } from "./AppLogo";
 
 interface ContextMenuState {
   tabId: string;
@@ -48,6 +51,8 @@ export const TabBar: React.FC = () => {
   const duplicateTab = useAppStore((s) => s.duplicateTab);
   const reorderTabs = useAppStore((s) => s.reorderTabs);
   const togglePinTab = useAppStore((s) => s.togglePinTab);
+  const sleepTab = useAppStore((s) => s.sleepTab);
+  const wakeTab = useAppStore((s) => s.wakeTab);
   const renameTab = useAppStore((s) => s.renameTab);
   const setTabTheme = useAppStore((s) => s.setTabTheme);
   const splitSpecificPane = useAppStore((s) => s.splitSpecificPane);
@@ -160,13 +165,20 @@ export const TabBar: React.FC = () => {
   const ctxPaneIds = ctxTab ? collectPaneIds(ctxTab.layout) : [];
   const ctxFirstPane = ctxPaneIds[0] ? panes[ctxPaneIds[0]] : undefined;
   const ctxCurrentTheme = ctxFirstPane?.theme ?? null;
+  const ctxIsSleeping =
+    ctxPaneIds.length > 0 && ctxPaneIds.every((id) => panes[id]?.isSleeping);
 
   return (
     <div className="tabbar-strip">
+      <div className="tabbar-brand" title="Terminal Cosmos">
+        <AppLogo size={26} />
+      </div>
+      <div className="tabbar-divider" />
       <div className="tabbar" role="tablist" aria-label="Terminal Tabs">
         {tabs.map((tab, idx) => {
           const isActive = tab.tabId === ws?.activeTabId;
           const paneIds = collectPaneIds(tab.layout);
+          const isSleeping = paneIds.length > 0 && paneIds.every((id) => panes[id]?.isSleeping);
           const hasUnread = paneIds.some((id) => panes[id]?.unreadActivity);
           const firstPane = panes[paneIds[0]];
           const firstLeaf = paneIds[0] ? findPaneLeaf(tab.layout, paneIds[0]) : null;
@@ -190,6 +202,7 @@ export const TabBar: React.FC = () => {
           ).sort((a, b) => a - b);
           const tabTooltip = [
             fullPath ?? "Double-click to rename · Right-click for theme & terminal settings",
+            isSleeping ? "Sleeping to save memory & CPU (click to wake)" : null,
             tabPorts.length > 0 ? `Listening: ${tabPorts.map((p) => `:${p}`).join(", ")}` : null,
             isBroadcasting ? "Broadcast input active" : null,
             tabProgress ? `Progress: ${formatProgressBadge(tabProgress)}` : null,
@@ -212,7 +225,7 @@ export const TabBar: React.FC = () => {
                 }
                 setDragIndex(null);
               }}
-              className={`tab-item ${isActive ? "active" : ""}`}
+              className={`tab-item ${isActive ? "active" : ""} ${isSleeping ? "sleeping" : ""}`}
               onClick={() => selectTab(tab.tabId)}
               onContextMenu={(e) => openTabContextMenu(e, tab.tabId)}
               onDoubleClick={(e) => {
@@ -220,10 +233,16 @@ export const TabBar: React.FC = () => {
                 startRenamingTab(tab.tabId, displayTitle);
               }}
             >
-              <span
-                className="tab-accent"
-                style={{ background: tab.color ?? "#38bdf8" }}
-              />
+              {isSleeping ? (
+                <span title="Sleeping tab" className="tab-sleep-icon">
+                  <Moon size={11} />
+                </span>
+              ) : (
+                <span
+                  className="tab-accent"
+                  style={{ background: tab.color ?? "#38bdf8" }}
+                />
+              )}
               {tab.pinned && (
                 <span title="Pinned tab" style={{ display: "inline-flex", alignItems: "center" }}>
                   <Pin size={11} />
@@ -523,6 +542,23 @@ export const TabBar: React.FC = () => {
                 <span className="sidebar-item-main">
                   <Pin size={12} />
                   <span>{ctxTab.pinned ? "Unpin Tab" : "Pin Tab"}</span>
+                </span>
+              </button>
+              <button
+                className="sidebar-item"
+                onClick={() => {
+                  const id = ctxTab.tabId;
+                  setCtxMenu(null);
+                  if (ctxIsSleeping) {
+                    wakeTab(id);
+                  } else {
+                    void sleepTab(id);
+                  }
+                }}
+              >
+                <span className="sidebar-item-main">
+                  {ctxIsSleeping ? <Zap size={12} /> : <Moon size={12} />}
+                  <span>{ctxIsSleeping ? "Wake Tab" : "Sleep Tab"}</span>
                 </span>
               </button>
               {ctxFirstPane && (

@@ -274,18 +274,35 @@ export const SettingsModal: React.FC = () => {
             </div>
           </div>
 
-          <div className="form-field">
-            <label>Default Close Policy</label>
-            <select
-              value={settings.defaultClosePolicy}
-              onChange={(e) =>
-                void updateSettings({ defaultClosePolicy: e.target.value as ClosePolicy })
-              }
-            >
-              <option value="confirmIfActive">Confirm when closing active session</option>
-              <option value="alwaysConfirm">Always confirm</option>
-              <option value="neverConfirm">Close without confirmation</option>
-            </select>
+          <div className="form-row">
+            <div className="form-field">
+              <label>Default Close Policy</label>
+              <select
+                value={settings.defaultClosePolicy}
+                onChange={(e) =>
+                  void updateSettings({ defaultClosePolicy: e.target.value as ClosePolicy })
+                }
+              >
+                <option value="confirmIfActive">Confirm when closing active session</option>
+                <option value="alwaysConfirm">Always confirm</option>
+                <option value="neverConfirm">Close without confirmation</option>
+              </select>
+            </div>
+            <div className="form-field">
+              <label>Sleep Idle Unfocused Tabs</label>
+              <select
+                value={settings.tabSleepTimeoutMinutes ?? 15}
+                onChange={(e) =>
+                  void updateSettings({ tabSleepTimeoutMinutes: Number(e.target.value) })
+                }
+              >
+                <option value={0}>Off (Never auto-sleep)</option>
+                <option value={5}>After 5 minutes</option>
+                <option value={15}>After 15 minutes (Recommended)</option>
+                <option value={30}>After 30 minutes</option>
+                <option value={60}>After 1 hour</option>
+              </select>
+            </div>
           </div>
 
           <label style={{ display: "flex", alignItems: "center", gap: 8 }}>

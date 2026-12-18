@@ -130,6 +130,38 @@ public struct TerminalPaneView: View {
                         searchStep += delta
                     }
                 )
+            } else if appState.isPaneSleeping(config.paneId) {
+                VStack(spacing: 12) {
+                    Image(systemName: "moon.zzz.fill")
+                        .font(.system(size: 28))
+                        .foregroundColor(CosmosUI.textSecondary)
+                    Text("Terminal is sleeping")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(CosmosUI.textPrimary)
+                    if let cwd = config.cwd, !cwd.isEmpty {
+                        Text(cwd)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(CosmosUI.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 24)
+                    }
+                    Text("Shell process stopped to save memory and CPU.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(CosmosUI.textSecondary)
+                    Button {
+                        appState.wakeTab(containingPaneId: config.paneId)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 11))
+                            Text("Wake Terminal")
+                        }
+                    }
+                    .buttonStyle(CosmosPrimaryButtonStyle())
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CosmosUI.bgRoot.opacity(appState.settings.isTerminalTranslucent ? 0.45 : 1.0))
             } else {
                 ProgressView("Starting shell...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

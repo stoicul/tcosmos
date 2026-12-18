@@ -10,6 +10,22 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### macOS
 - *(None yet)*
 
+## [macos-v0.3.3] - 2026-12-19
+
+### Added
+- Automatic and manual idle tab sleep (`Sleep Tab` / `Wake Terminal`) sparing tabs with running subprocesses or listening ports, with CWD and per-pane command history restoration on wake and a timeout setting in Settings & Command Palette.
+
+### Changed
+- Aligned the top-left `tCosmos` logo over the collapsed sidebar rail and updated window and sidebar branding to **Terminal Cosmos**.
+
+## [windows-v0.2.6] - 2026-12-19
+
+### Added
+- Automatic and manual idle tab sleep (`Sleep Tab` / `Wake Terminal`) sparing busy/active tabs, with CWD and per-pane command history restoration on wake and a timeout setting in Settings & Command Palette.
+
+### Changed
+- Aligned the top-left `tCosmos` logo and updated window and sidebar branding to **Terminal Cosmos**.
+
 ## [windows-v0.2.5] - 2026-12-17
 
 ### Changed

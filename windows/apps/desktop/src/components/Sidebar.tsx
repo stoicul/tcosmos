@@ -17,7 +17,6 @@ import {
 } from "lucide-react";
 import { shellShortBadge } from "../bridge/types";
 import { useAppStore } from "../stores/appStore";
-import { AppLogo } from "./AppLogo";
 
 export const Sidebar: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
@@ -61,7 +60,7 @@ export const Sidebar: React.FC = () => {
   if (!settings.showSidebar) {
     return (
       <aside className="sidebar-collapsed-rail" aria-label="Collapsed Sidebar Rail">
-        <div className="sidebar-collapsed-header">
+        <div className="sidebar-collapsed-body">
           <button
             className="btn-icon"
             title="Expand Left Panel (Ctrl+B)"
@@ -69,8 +68,6 @@ export const Sidebar: React.FC = () => {
           >
             <PanelLeftOpen size={15} />
           </button>
-        </div>
-        <div className="sidebar-collapsed-body">
           <button
             className="btn-icon"
             title="New Default Shell Tab"
@@ -122,26 +119,27 @@ export const Sidebar: React.FC = () => {
 
   return (
     <aside className="sidebar" aria-label="Workspaces and Profiles">
-      <div className="sidebar-collapse-row">
-        <div className="brand" style={{ paddingRight: 0 }}>
-          <AppLogo size={18} />
-          <span style={{ fontSize: 12 }}>tCosmos</span>
-        </div>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
-          <button
-            className="btn-icon"
-            title="Command Palette (Ctrl+Shift+P)"
-            onClick={() => setModal({ kind: "commandPalette" })}
-          >
-            <Search size={13} />
-          </button>
-          <button
-            className="btn-icon"
-            title="Collapse Left Panel (Ctrl+B)"
-            onClick={toggleSidebar}
-          >
-            <PanelLeftClose size={14} />
-          </button>
+      <div className="sidebar-top-group">
+        <div className="sidebar-collapse-row">
+          <div className="sidebar-brand-banner" title="Terminal Cosmos">
+            <span className="sidebar-brand-title">Terminal Cosmos</span>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+            <button
+              className="btn-icon"
+              title="Command Palette (Ctrl+Shift+P)"
+              onClick={() => setModal({ kind: "commandPalette" })}
+            >
+              <Search size={13} />
+            </button>
+            <button
+              className="btn-icon"
+              title="Collapse Left Panel (Ctrl+B)"
+              onClick={toggleSidebar}
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          </div>
         </div>
       </div>
 

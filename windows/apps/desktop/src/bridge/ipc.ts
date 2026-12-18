@@ -118,6 +118,7 @@ const defaultSettings: AppSettings = {
   ambientEffectIntensity: 0.55,
   shellIntegrationEnabled: true,
   separateTerminalHistory: true,
+  tabSleepTimeoutMinutes: 15,
 };
 
 export const ipc = {

@@ -13,9 +13,14 @@ interface CommandItem {
 export const CommandPalette: React.FC = () => {
   const profiles = useAppStore((s) => s.profiles);
   const workspaces = useAppStore((s) => s.workspaces);
+  const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
+  const panes = useAppStore((s) => s.panes);
   const focusedPaneId = useAppStore((s) => s.focusedPaneId);
   const openNewTab = useAppStore((s) => s.openNewTab);
   const duplicateTab = useAppStore((s) => s.duplicateTab);
+  const sleepTab = useAppStore((s) => s.sleepTab);
+  const wakeTab = useAppStore((s) => s.wakeTab);
+  const sleepInactiveTabs = useAppStore((s) => s.sleepInactiveTabs);
   const splitActivePane = useAppStore((s) => s.splitActivePane);
   const switchWorkspace = useAppStore((s) => s.switchWorkspace);
   const setPaneTheme = useAppStore((s) => s.setPaneTheme);
@@ -40,6 +45,36 @@ export const CommandPalette: React.FC = () => {
         label: "Duplicate Active Tab (Ctrl+Shift+D)",
         category: "Tab",
         run: () => void duplicateTab(),
+      },
+      {
+        id: "sleep-wake-active-tab",
+        label: (() => {
+          const ws = workspaces.find((w) => w.id === activeWorkspaceId);
+          const tab = ws?.tabs.find((t) => t.tabId === ws.activeTabId);
+          if (!tab) return "Sleep Active Tab";
+          const sleeping = tab.layout.type === "terminal"
+            ? Boolean(panes[tab.layout.paneId]?.isSleeping)
+            : Boolean(focusedPaneId && panes[focusedPaneId]?.isSleeping);
+          return sleeping ? "Wake Active Tab" : "Sleep Active Tab";
+        })(),
+        category: "Tab",
+        run: () => {
+          const ws = workspaces.find((w) => w.id === activeWorkspaceId);
+          const tab = ws?.tabs.find((t) => t.tabId === ws.activeTabId);
+          if (!tab) return;
+          const sleeping = focusedPaneId ? Boolean(panes[focusedPaneId]?.isSleeping) : false;
+          if (sleeping) {
+            wakeTab(tab.tabId);
+          } else {
+            void sleepTab(tab.tabId);
+          }
+        },
+      },
+      {
+        id: "sleep-inactive-tabs",
+        label: "Sleep All Idle Background Tabs",
+        category: "Tab",
+        run: () => void sleepInactiveTabs(),
       },
       {
         id: "split-right",
