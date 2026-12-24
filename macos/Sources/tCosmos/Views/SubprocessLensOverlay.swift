@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import SwiftUI
 
 /// Top-right floating bubbles for nested subprocesses triggered by the running command
@@ -17,8 +16,6 @@ public struct SubprocessLensOverlay: View {
     @State private var copiedCommand: Bool = false
     @State private var copiedOutput: Bool = false
     @State private var now: Date = Date()
-
-    private let refreshTimer = Timer.publish(every: 0.65, on: .main, in: .common).autoconnect()
 
     public init(
         session: LiveTerminalSession,
@@ -80,10 +77,19 @@ public struct SubprocessLensOverlay: View {
                 collapseLens()
             }
         }
-        .onReceive(refreshTimer) { tick in
+        .task(id: expandedPid) {
             guard expandedPid != nil else { return }
-            now = tick
-            refreshOutput()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, expandedPid != nil else { break }
+                now = Date()
+                refreshOutput()
+            }
+        }
+        .onDisappear {
+            if session.isSubprocessLensExpanded {
+                session.isSubprocessLensExpanded = false
+            }
         }
     }
 
@@ -385,15 +391,18 @@ public struct SubprocessLensOverlay: View {
     }
 
     private func expandLens(for process: SubprocessInfo) {
+        session.isSubprocessLensExpanded = true
         withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
             expandedPid = process.pid
             pinnedExitedProcess = process
             now = Date()
         }
+        session.refreshSubprocesses()
         refreshOutput()
     }
 
     private func collapseLens() {
+        session.isSubprocessLensExpanded = false
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             expandedPid = nil
             pinnedExitedProcess = nil

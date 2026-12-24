@@ -302,7 +302,8 @@ private struct TerminalPaneContentView: View {
                             effect: appState.settings.ambientEffect,
                             intensity: appState.settings.ambientEffectIntensity,
                             activityLevel: session.activityLevel,
-                            isCommandRunning: session.commandRunning
+                            isCommandRunning: session.commandRunning,
+                            isPaused: !appState.isAppVisible
                         )
                     }
 
@@ -793,7 +794,8 @@ private struct PaneHeaderView: View {
                 CosmosOscProgressBar(
                     progress: progress,
                     accentColor: theme.accent.swiftUIColor,
-                    height: 2.5
+                    height: 2.5,
+                    isPaused: !appState.isAppVisible
                 )
             }
         }

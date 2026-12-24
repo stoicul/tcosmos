@@ -10,6 +10,11 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### macOS
 - *(None yet)*
 
+## [macos-v0.3.4] - 2026-12-24
+
+### Changed
+- Reduced macOS energy usage by coalescing PTY output bursts, eliminating idle `git status` and `libproc` polling storms, batching CoreText terminal rendering with dirty-rect cursor blinks, pausing hidden animations/blur, and deduplicating workspace disk writes.
+
 ## [macos-v0.3.3] - 2026-12-19
 
 ### Added

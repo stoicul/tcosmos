@@ -7,6 +7,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public var popover: NSPopover?
     public var mainWindow: NSWindow?
     public let appState = AppState()
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -16,12 +17,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         appState.onSettingsChanged = { [weak self] newSettings in
             self?.syncMenuBarItem(enabled: newSettings.showMenuBarItem)
+            self?.applyWindowOpacity(for: newSettings)
         }
         syncMenuBarItem(enabled: appState.settings.showMenuBarItem)
+        installAppLifecycleObservers()
         showMainWindow()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        lifecycleObservers.removeAll()
         appState.shutdownAllSessions()
     }
 
@@ -44,17 +51,64 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             window.title = "Terminal Cosmos"
             window.minSize = NSSize(width: 900, height: 560)
             window.isReleasedWhenClosed = false
-            window.isOpaque = false
-            window.backgroundColor = .clear
             window.appearance = NSAppearance(named: .darkAqua)
             window.contentViewController = hostingController
             window.center()
             window.setFrameAutosaveName("tCosmosMainWindowAutosave")
             self.mainWindow = window
+            applyWindowOpacity(for: appState.settings)
+            installWindowLifecycleObservers(for: window)
         }
 
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func applyWindowOpacity(for settings: AppSettings) {
+        guard let window = mainWindow else { return }
+        let translucent = settings.isTerminalTranslucent
+        window.isOpaque = !translucent
+        window.backgroundColor = translucent ? .clear : NSColor(CosmosUI.bgRoot)
+    }
+
+    private func installAppLifecycleObservers() {
+        let nc = NotificationCenter.default
+        lifecycleObservers.append(
+            nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let visible = self.mainWindow?.occlusionState.contains(.visible) ?? true
+                    self.appState.updateAppLifecycle(isActive: true, isVisible: visible)
+                }
+            }
+        )
+        lifecycleObservers.append(
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.appState.updateAppLifecycle(isActive: false)
+                }
+            }
+        )
+    }
+
+    private func installWindowLifecycleObservers(for window: NSWindow) {
+        let nc = NotificationCenter.default
+        let updateVisibility: @Sendable (Notification) -> Void = { [weak self, weak window] _ in
+            Task { @MainActor [weak self, weak window] in
+                guard let self, let window else { return }
+                let visible = !window.isMiniaturized && window.occlusionState.contains(.visible)
+                self.appState.updateAppLifecycle(isVisible: visible)
+            }
+        }
+        lifecycleObservers.append(
+            nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main, using: updateVisibility)
+        )
+        lifecycleObservers.append(
+            nc.addObserver(forName: NSWindow.didMiniaturizeNotification, object: window, queue: .main, using: updateVisibility)
+        )
+        lifecycleObservers.append(
+            nc.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: window, queue: .main, using: updateVisibility)
+        )
     }
 
     private func syncMenuBarItem(enabled: Bool) {

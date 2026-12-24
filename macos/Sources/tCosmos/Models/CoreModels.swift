@@ -927,6 +927,26 @@ public struct SubprocessInfo: Identifiable, Equatable, Sendable {
 
     public var id: pid_t { pid }
 
+    /// Compares all UI-visible fields except live CPU/memory counters, so collapsed
+    /// subprocess badges don't trigger SwiftUI invalidations on every poll tick.
+    public func matchesStructurally(_ other: SubprocessInfo) -> Bool {
+        pid == other.pid
+            && ppid == other.ppid
+            && parentName == other.parentName
+            && depth == other.depth
+            && name == other.name
+            && cmdline == other.cmdline
+            && cwd == other.cwd
+            && stdoutPath == other.stdoutPath
+            && stderrPath == other.stderrPath
+            && stdoutIsPipe == other.stdoutIsPipe
+            && stderrIsPipe == other.stderrIsPipe
+            && listeningPorts == other.listeningPorts
+            && isForeground == other.isForeground
+            && stateCode == other.stateCode
+            && startTimeSec == other.startTimeSec
+    }
+
     public var displayName: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }

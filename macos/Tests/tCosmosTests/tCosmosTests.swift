@@ -1,3 +1,5 @@
+import AppKit
+import CoreText
 import XCTest
 @testable import tCosmos
 
@@ -534,5 +536,167 @@ final class tCosmosTests: XCTestCase {
         XCTAssertFalse(state.canAutoSleepTab(bgTab, workspaceId: ws.id))
         state.settings.tabSleepTimeoutMinutes = 0
         XCTAssertFalse(state.canAutoSleepTab(activeTab, workspaceId: ws.id))
+    }
+
+    func testSubprocessStructuralEqualityIgnoresVolatileMetrics() {
+        let base = SubprocessInfo(
+            pid: 4242,
+            ppid: 1000,
+            parentName: "node",
+            depth: 2,
+            name: "esbuild",
+            cmdline: "esbuild --service",
+            cwd: "/tmp",
+            stdoutPath: nil,
+            stderrPath: nil,
+            stdoutIsPipe: true,
+            stderrIsPipe: false,
+            listeningPorts: [3000],
+            isForeground: true,
+            stateCode: 2,
+            startTimeSec: 1700000000,
+            residentBytes: 10_000_000,
+            cpuTimeNs: 500_000
+        )
+        let tickLater = SubprocessInfo(
+            pid: 4242,
+            ppid: 1000,
+            parentName: "node",
+            depth: 2,
+            name: "esbuild",
+            cmdline: "esbuild --service",
+            cwd: "/tmp",
+            stdoutPath: nil,
+            stderrPath: nil,
+            stdoutIsPipe: true,
+            stderrIsPipe: false,
+            listeningPorts: [3000],
+            isForeground: true,
+            stateCode: 2,
+            startTimeSec: 1700000000,
+            residentBytes: 12_500_000,
+            cpuTimeNs: 950_000
+        )
+        let portAdded = SubprocessInfo(
+            pid: 4242,
+            ppid: 1000,
+            parentName: "node",
+            depth: 2,
+            name: "esbuild",
+            cmdline: "esbuild --service",
+            cwd: "/tmp",
+            stdoutPath: nil,
+            stderrPath: nil,
+            stdoutIsPipe: true,
+            stderrIsPipe: false,
+            listeningPorts: [3000, 5173],
+            isForeground: true,
+            stateCode: 2,
+            startTimeSec: 1700000000,
+            residentBytes: 12_500_000,
+            cpuTimeNs: 950_000
+        )
+
+        XCTAssertNotEqual(base, tickLater)
+        XCTAssertTrue(base.matchesStructurally(tickLater))
+        XCTAssertFalse(base.matchesStructurally(portAdded))
+    }
+
+    func testStorageServiceDeduplicatesIdenticalWorkspaceSaves() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tcosmos-storage-dedup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let storage = StorageService(appSupportDirectory: tmpDir)
+        let pane = TerminalPaneConfig(paneId: "p1", profileId: "local.zsh", cwd: "/tmp")
+        let tab = WorkspaceTab(tabId: "t1", title: "tmp", layout: .terminal(pane))
+        let ws = Workspace(id: "w1", name: "Main", tabs: [tab], activeTabId: "t1")
+        let doc = WorkspacesDocument(schemaVersion: 1, activeWorkspaceId: "w1", workspaces: [ws])
+
+        storage.saveWorkspaces(doc)
+        let url = tmpDir.appendingPathComponent("workspaces.json")
+        let attrs1 = try FileManager.default.attributesOfItem(atPath: url.path)
+        let inode1 = attrs1[.systemFileNumber] as? NSNumber
+
+        // Saving identical document should be a no-op (no atomic rewrite -> same inode)
+        storage.saveWorkspaces(doc)
+        let attrs2 = try FileManager.default.attributesOfItem(atPath: url.path)
+        let inode2 = attrs2[.systemFileNumber] as? NSNumber
+        XCTAssertEqual(inode1, inode2)
+    }
+
+    func testCoreTextFlippedGlyphOrientationMatchesAppKit() throws {
+        let font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        let width = 32
+        let height = 32
+
+        func renderAndFindBounds(_ drawBlock: (CGContext) -> Void) -> (minY: Int, maxY: Int, topInk: Int, bottomInk: Int) {
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: width,
+                pixelsHigh: height,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: width * 4,
+                bitsPerPixel: 32
+            )!
+            NSGraphicsContext.saveGraphicsState()
+            let baseCtx = NSGraphicsContext(bitmapImageRep: rep)!.cgContext
+            baseCtx.translateBy(x: 0, y: CGFloat(height))
+            baseCtx.scaleBy(x: 1, y: -1)
+            let gctx = NSGraphicsContext(cgContext: baseCtx, flipped: true)
+            NSGraphicsContext.current = gctx
+            drawBlock(gctx.cgContext)
+            NSGraphicsContext.restoreGraphicsState()
+
+            var minY = height
+            var maxY = -1
+            for y in 0..<height {
+                for x in 0..<width {
+                    if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.1 {
+                        minY = min(minY, y)
+                        maxY = max(maxY, y)
+                    }
+                }
+            }
+            let midY = (minY + maxY) / 2
+            var topInk = 0
+            var bottomInk = 0
+            for y in minY...max(minY, maxY) {
+                for x in 0..<width {
+                    if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.1 {
+                        if y <= midY { topInk += 1 } else { bottomInk += 1 }
+                    }
+                }
+            }
+            return (minY, maxY, topInk, bottomInk)
+        }
+
+        // Draw an asymmetric glyph ('L') both ways and compare vertical bounds + right-side-up orientation
+        let nsBounds = renderAndFindBounds { _ in
+            ("L" as NSString).draw(
+                at: CGPoint(x: 6, y: 6),
+                withAttributes: [.font: font, .foregroundColor: NSColor.white]
+            )
+        }
+
+        let ctBounds = renderAndFindBounds { ctx in
+            var ch: UniChar = 76 // 'L'
+            var glyph: CGGlyph = 0
+            CTFontGetGlyphsForCharacters(font as CTFont, &ch, &glyph, 1)
+            var pos = CGPoint(x: 6, y: -(6 + font.ascender))
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.setTextDrawingMode(.fill)
+            ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+            CTFontDrawGlyphs(font as CTFont, &glyph, &pos, 1, ctx)
+        }
+
+        XCTAssertGreaterThan(ctBounds.bottomInk, ctBounds.topInk)
+        XCTAssertGreaterThan(nsBounds.bottomInk, nsBounds.topInk)
+        XCTAssertLessThanOrEqual(abs(ctBounds.minY - nsBounds.minY), 2)
+        XCTAssertLessThanOrEqual(abs(ctBounds.maxY - nsBounds.maxY), 2)
     }
 }

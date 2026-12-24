@@ -53,7 +53,7 @@ public final class AppState: ObservableObject {
     @Published public var activeWorkspaceId: String?
     @Published public var focusedPaneId: String? {
         didSet {
-            if let focusedPaneId {
+            if let focusedPaneId, sessions[focusedPaneId]?.unreadActivity == true {
                 sessions[focusedPaneId]?.unreadActivity = false
             }
         }
@@ -72,6 +72,8 @@ public final class AppState: ObservableObject {
     @Published public var pendingMultilinePaste: PendingMultilinePaste?
     @Published public var promptJumpRequest: PromptJumpRequest?
     @Published public var updateStatus: UpdateStatus = .idle
+    @Published public var isAppActive: Bool = true
+    @Published public var isAppVisible: Bool = true
 
     public let storage = StorageService()
     public let updateService = UpdateService()
@@ -82,6 +84,7 @@ public final class AppState: ObservableObject {
     private var sleepTimer: Timer?
     private var updateTimer: Timer?
     private var updateTask: Task<Void, Never>?
+    private var lastOutputActivityMarkByPane: [String: TimeInterval] = [:]
     public var tabLastActiveAt: [String: Date] = [:]
     public var onSettingsChanged: ((AppSettings) -> Void)?
 
@@ -122,26 +125,32 @@ public final class AppState: ObservableObject {
         }
 
         cwdTimer?.invalidate()
-        cwdTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+        let nextCwdTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshAllLiveCwds()
                 self?.persistWorkspaces()
             }
         }
+        nextCwdTimer.tolerance = 3.0
+        cwdTimer = nextCwdTimer
 
         processTimer?.invalidate()
-        processTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        let nextProcessTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshAllForegroundProcesses()
             }
         }
+        nextProcessTimer.tolerance = 0.4
+        processTimer = nextProcessTimer
 
         sleepTimer?.invalidate()
-        sleepTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+        let nextSleepTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.sleepIdleTabsIfNeeded()
             }
         }
+        nextSleepTimer.tolerance = 10.0
+        sleepTimer = nextSleepTimer
 
         // Check for new GitHub Releases shortly after launch, then every 10 minutes.
         Task { @MainActor [weak self] in
@@ -149,10 +158,35 @@ public final class AppState: ObservableObject {
             self?.checkForUpdates(manual: false)
         }
         updateTimer?.invalidate()
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 600.0, repeats: true) { [weak self] _ in
+        let nextUpdateTimer = Timer.scheduledTimer(withTimeInterval: 600.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.checkForUpdates(manual: false)
             }
+        }
+        nextUpdateTimer.tolerance = 60.0
+        updateTimer = nextUpdateTimer
+    }
+
+    public func updateAppLifecycle(isActive: Bool? = nil, isVisible: Bool? = nil) {
+        let wasVisible = isAppVisible
+        let wasActive = isAppActive
+        if let isActive, isAppActive != isActive {
+            isAppActive = isActive
+        }
+        if let isVisible, isAppVisible != isVisible {
+            isAppVisible = isVisible
+        }
+        if (isAppVisible && !wasVisible) || (isAppActive && !wasActive) {
+            refreshActiveTabContext()
+        }
+    }
+
+    private func refreshActiveTabContext() {
+        guard let tab = activeTab else { return }
+        for paneId in tab.layout.allPaneIds {
+            guard let session = sessions[paneId], session.state == .running else { continue }
+            session.refreshForegroundProcess(includeActivityClassification: settings.showTabActivityIndicators)
+            session.refreshGitStatus()
         }
     }
 
@@ -328,10 +362,13 @@ public final class AppState: ObservableObject {
         tabLastActiveAt[tabId] = Date()
         if let tab = workspaces[wsIdx].tabs.first(where: { $0.tabId == tabId }) {
             for pid in tab.layout.allPaneIds {
-                sessions[pid]?.unreadActivity = false
+                if sessions[pid]?.unreadActivity == true {
+                    sessions[pid]?.unreadActivity = false
+                }
             }
             focusedPaneId = tab.layout.allPaneIds.first
             ensureSessionsStarted(for: tab.layout)
+            refreshActiveTabContext()
         }
         persistWorkspaces()
     }
@@ -714,6 +751,7 @@ public final class AppState: ObservableObject {
             tabLastActiveAt[tab.tabId] = Date()
             focusedPaneId = tab.layout.allPaneIds.first
             ensureSessionsStarted(for: tab.layout)
+            refreshActiveTabContext()
         }
         persistWorkspaces()
     }
@@ -1052,8 +1090,14 @@ public final class AppState: ObservableObject {
     }
 
     public func shutdownAllSessions() {
+        cwdTimer?.invalidate()
+        cwdTimer = nil
+        processTimer?.invalidate()
+        processTimer = nil
         sleepTimer?.invalidate()
         sleepTimer = nil
+        updateTimer?.invalidate()
+        updateTimer = nil
         for session in sessions.values {
             session.close(force: false)
         }
@@ -1138,9 +1182,14 @@ public final class AppState: ObservableObject {
             }
             session.onOutputReceived = { [weak self, weak session] in
                 guard let self, let session else { return }
-                self.markTabActive(containingPaneId: config.paneId)
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                let lastMark = self.lastOutputActivityMarkByPane[config.paneId] ?? 0
+                if nowUptime - lastMark >= 5.0 {
+                    self.lastOutputActivityMarkByPane[config.paneId] = nowUptime
+                    self.markTabActive(containingPaneId: config.paneId)
+                }
                 let isInActiveTab = self.activeTab?.layout.allPaneIds.contains(config.paneId) ?? false
-                if !isInActiveTab {
+                if !isInActiveTab && !session.unreadActivity {
                     session.unreadActivity = true
                 }
             }
@@ -1217,44 +1266,69 @@ public final class AppState: ObservableObject {
     }
 
     private func syncSessionMetadata(paneId: String, session: LiveTerminalSession) {
-        guard let wsIdx = workspaces.firstIndex(where: { $0.id == activeWorkspaceId }) else { return }
-        for tabIdx in workspaces[wsIdx].tabs.indices {
-            if workspaces[wsIdx].tabs[tabIdx].layout.allPaneIds.contains(paneId) {
-                workspaces[wsIdx].tabs[tabIdx].layout = workspaces[wsIdx].tabs[tabIdx].layout.updatingPane(paneId) { pane in
-                    pane.cwd = session.cwd.path
-                }
-                if !workspaces[wsIdx].tabs[tabIdx].customTitle {
-                    let firstPaneId = workspaces[wsIdx].tabs[tabIdx].layout.allPaneIds.first
+        for wsIdx in workspaces.indices {
+            for tabIdx in workspaces[wsIdx].tabs.indices {
+                let tab = workspaces[wsIdx].tabs[tabIdx]
+                guard let existingPane = tab.layout.findPane(paneId) else { continue }
+
+                let nextCwd = session.cwd.path
+                let cwdChanged = existingPane.cwd != nextCwd
+
+                var nextTitle = tab.title
+                if !tab.customTitle {
+                    let firstPaneId = tab.layout.allPaneIds.first
                     if firstPaneId == paneId,
-                       let folder = Self.folderDisplayName(for: session.cwd.path) {
-                        workspaces[wsIdx].tabs[tabIdx].title = folder
+                       let folder = Self.folderDisplayName(for: nextCwd) {
+                        nextTitle = folder
                     }
                 }
-                break
+                let titleChanged = nextTitle != tab.title
+
+                if cwdChanged {
+                    workspaces[wsIdx].tabs[tabIdx].layout = tab.layout.updatingPane(paneId) { pane in
+                        pane.cwd = nextCwd
+                    }
+                }
+                if titleChanged {
+                    workspaces[wsIdx].tabs[tabIdx].title = nextTitle
+                }
+                return
             }
         }
     }
 
     private func refreshAllLiveCwds() {
-        for session in sessions.values where session.state == .running {
+        let activePaneIds = Set(activeTab?.layout.allPaneIds ?? [])
+        for (paneId, session) in sessions where session.state == .running {
             session.refreshLiveCwd()
-            session.refreshGitStatus()
+            // Only periodically refresh git status for visible active-tab panes;
+            // background tabs refresh on CWD change, command completion, or tab activation.
+            if isAppVisible && activePaneIds.contains(paneId) {
+                session.refreshGitStatus()
+            }
         }
     }
 
     private func refreshAllForegroundProcesses() {
         processPollTick &+= 1
-        let fullTick = (processPollTick % 2 == 0)
-        for session in sessions.values where session.state == .running {
-            if fullTick {
-                if settings.showTabActivityIndicators {
-                    session.refreshForegroundProcess()
-                } else {
-                    session.refreshSubprocesses()
-                }
-                session.refreshGitStatus()
-            } else if session.commandRunning || !session.subprocesses.isEmpty {
-                session.refreshSubprocesses()
+
+        // When window is occluded/minimized, drastically reduce polling (every ~10.5s)
+        // just to keep idle-tab auto-sleep state accurate.
+        if !isAppVisible {
+            guard processPollTick % 7 == 0 else { return }
+            for session in sessions.values where session.state == .running {
+                session.refreshForegroundProcess(includeActivityClassification: settings.showTabActivityIndicators)
+            }
+            return
+        }
+
+        let activePaneIds = Set(activeTab?.layout.allPaneIds ?? [])
+        let pollBackgroundTabs = (processPollTick % 4 == 0) // ~6s for background tabs
+        let classify = settings.showTabActivityIndicators
+
+        for (paneId, session) in sessions where session.state == .running {
+            if activePaneIds.contains(paneId) || pollBackgroundTabs || session.isSubprocessLensExpanded {
+                session.refreshForegroundProcess(includeActivityClassification: classify)
             }
         }
     }
@@ -1334,7 +1408,7 @@ public final class AppState: ObservableObject {
         for pid in tab.layout.allPaneIds {
             if let session = sessions.removeValue(forKey: pid) {
                 if session.state == .running {
-                    session.refreshLiveCwd()
+                    session.refreshLiveCwd(synchronous: true)
                 }
                 let latestCwd = session.cwd.path
                 if !latestCwd.isEmpty {

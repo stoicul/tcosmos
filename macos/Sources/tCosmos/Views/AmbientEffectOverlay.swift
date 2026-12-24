@@ -5,17 +5,20 @@ public struct AmbientEffectOverlay: View {
     public let intensity: Double
     public var activityLevel: Double = 0.0
     public var isCommandRunning: Bool = false
+    public var isPaused: Bool = false
 
     public init(
         effect: AmbientEffect,
         intensity: Double,
         activityLevel: Double = 0.0,
-        isCommandRunning: Bool = false
+        isCommandRunning: Bool = false,
+        isPaused: Bool = false
     ) {
         self.effect = effect
         self.intensity = intensity
         self.activityLevel = activityLevel
         self.isCommandRunning = isCommandRunning
+        self.isPaused = isPaused
     }
 
     public var body: some View {
@@ -26,7 +29,8 @@ public struct AmbientEffectOverlay: View {
             SnowfallCanvasView(
                 intensity: min(1.0, max(0.15, intensity)),
                 activityLevel: min(1.0, max(0.0, activityLevel)),
-                isCommandRunning: isCommandRunning
+                isCommandRunning: isCommandRunning,
+                isPaused: isPaused
             )
             .allowsHitTesting(false)
         }
@@ -63,6 +67,7 @@ private struct SnowfallCanvasView: View {
     let intensity: Double
     let activityLevel: Double
     let isCommandRunning: Bool
+    let isPaused: Bool
 
     @StateObject private var driftState = SnowDriftState()
 
@@ -104,7 +109,7 @@ private struct SnowfallCanvasView: View {
     }()
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
             let now = context.date.timeIntervalSinceReferenceDate
             let activeCount = max(14, min(Self.flakes.count, Int(round(Double(Self.flakes.count) * intensity))))
             let alphaScale = 0.55 + 0.45 * intensity

@@ -18,14 +18,20 @@ public struct VisualEffectBackground: NSViewRepresentable {
         let view = NSVisualEffectView()
         view.material = material
         view.blendingMode = blendingMode
-        view.state = .active
+        view.state = .followsWindowActiveState
         return view
     }
 
     public func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = .active
+        if nsView.material != material {
+            nsView.material = material
+        }
+        if nsView.blendingMode != blendingMode {
+            nsView.blendingMode = blendingMode
+        }
+        if nsView.state != .followsWindowActiveState {
+            nsView.state = .followsWindowActiveState
+        }
     }
 }
 
@@ -1472,7 +1478,8 @@ private struct TabItemChipBody: View {
                 CosmosOscProgressBar(
                     progress: progress,
                     accentColor: glowColor,
-                    height: 2.2
+                    height: 2.2,
+                    isPaused: !appState.isAppVisible
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }

@@ -43,7 +43,10 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     private var lastGitCheckAt: Date = .distantPast
     private var lastGitCheckedPath: String = ""
     private var gitInspectTask: Task<Void, Never>?
-    private var isRefreshingSubprocesses: Bool = false
+    private var isRefreshingProcesses: Bool = false
+    private var isRefreshingCwd: Bool = false
+    public var isSubprocessLensExpanded: Bool = false
+    private let readCoalescer = PtyReadCoalescer()
     private var ptyPlainOutput: String = ""
     private var ptyBaseOffset: Int = 0
     private var commandOutputStartOffset: Int = 0
@@ -232,109 +235,149 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
         }
     }
 
-    public func refreshLiveCwd() {
+    public func refreshLiveCwd(synchronous: Bool = false) {
         guard state == .running, pid > 0, !oscConfirmedCwd else { return }
-        var buf = [CChar](repeating: 0, count: 4096)
-        if tcosmos_proc_cwd(pid, &buf, buf.count) == 0 {
-            let path = String(cString: buf)
-            if !path.isEmpty && path != cwd.path {
-                cwd = CwdState(path: path, source: .processInspection)
-                onSessionUpdate?()
+        let shellPid = pid
+        if synchronous {
+            var buf = [CChar](repeating: 0, count: 4096)
+            if tcosmos_proc_cwd(shellPid, &buf, buf.count) == 0 {
+                let path = String(cString: buf)
+                if !path.isEmpty && path != cwd.path {
+                    cwd = CwdState(path: path, source: .processInspection)
+                    onSessionUpdate?()
+                }
+            }
+            return
+        }
+        guard !isRefreshingCwd else { return }
+        isRefreshingCwd = true
+        procInspectQueue.async { [weak self] in
+            var buf = [CChar](repeating: 0, count: 4096)
+            let ok = tcosmos_proc_cwd(shellPid, &buf, buf.count) == 0
+            let path = ok ? String(cString: buf) : ""
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRefreshingCwd = false
+                guard self.state == .running, self.pid == shellPid, !self.oscConfirmedCwd else { return }
+                if !path.isEmpty && path != self.cwd.path {
+                    self.cwd = CwdState(path: path, source: .processInspection)
+                    self.onSessionUpdate?()
+                }
             }
         }
     }
 
-    public func refreshForegroundProcess() {
+    public func refreshForegroundProcess(includeActivityClassification: Bool = true) {
         guard state == .running, pid > 0 else {
             if activityKind != .idle { activityKind = .idle }
             if foregroundProcessSummary != nil { foregroundProcessSummary = nil }
-            return
-        }
-        var fgPid: pid_t = -1
-        var nameBuf = [CChar](repeating: 0, count: 256)
-        var cmdBuf = [CChar](repeating: 0, count: 1024)
-        let rc = tcosmos_pty_foreground_process(
-            masterFD,
-            pid,
-            &fgPid,
-            &nameBuf,
-            nameBuf.count,
-            &cmdBuf,
-            cmdBuf.count
-        )
-        let procName = rc == 0 ? String(cString: nameBuf) : nil
-        let cmdline = rc == 0 ? String(cString: cmdBuf) : nil
-        let classified = TabActivityClassifier.classify(
-            processName: procName,
-            cmdline: cmdline,
-            title: title,
-            commandRunning: commandRunning || (fgPid > 0 && fgPid != pid),
-            serverListeningHint: serverListeningHint
-        )
-        if activityKind != classified {
-            activityKind = classified
-        }
-        let summary: String? = {
-            if classified == .idle { return nil }
-            if let cmdline, !cmdline.isEmpty { return cmdline }
-            if let procName, !procName.isEmpty { return procName }
-            return classified.label
-        }()
-        if foregroundProcessSummary != summary {
-            foregroundProcessSummary = summary
-        }
-
-        var portsBuf = [UInt16](repeating: 0, count: 16)
-        var portsCount: Int = 0
-        let prc = tcosmos_pty_listening_ports(pid, &portsBuf, portsBuf.count, &portsCount)
-        let nextPorts = prc == 0 ? Array(portsBuf.prefix(portsCount)) : []
-        if listeningPorts != nextPorts {
-            listeningPorts = nextPorts
-        }
-        refreshSubprocesses()
-    }
-
-    public func refreshSubprocesses() {
-        guard state == .running, pid > 0 else {
+            if !listeningPorts.isEmpty { listeningPorts = [] }
             if !subprocesses.isEmpty { subprocesses = [] }
             subprocessOutputOffsets.removeAll()
             return
         }
-        guard !isRefreshingSubprocesses else { return }
-        isRefreshingSubprocesses = true
+        guard !isRefreshingProcesses else { return }
+        isRefreshingProcesses = true
+
         let fd = masterFD
         let shellPid = pid
+        let cmdRunningSnapshot = commandRunning
+        let titleSnapshot = title
+        let serverHintSnapshot = serverListeningHint
+        let hadSubprocesses = !subprocesses.isEmpty
+        let hadPorts = !listeningPorts.isEmpty
 
         procInspectQueue.async { [weak self] in
-            let maxItems = Int(TCOSMOS_MAX_SUBPROCESSES)
-            var rawItems = [tcosmos_subprocess_info](
-                repeating: tcosmos_subprocess_info(),
-                count: maxItems
+            var fgPid: pid_t = -1
+            var nameBuf = [CChar](repeating: 0, count: 256)
+            var cmdBuf = [CChar](repeating: 0, count: 1024)
+            let rc = tcosmos_pty_foreground_process(
+                fd,
+                shellPid,
+                &fgPid,
+                &nameBuf,
+                nameBuf.count,
+                &cmdBuf,
+                cmdBuf.count
             )
-            var count: Int = 0
-            let rc = rawItems.withUnsafeMutableBufferPointer { buf in
-                tcosmos_pty_subprocesses(fd, shellPid, buf.baseAddress, maxItems, &count)
-            }
-            let allDescendants: [SubprocessInfo] = rc == 0
-                ? rawItems.prefix(count).map { Self.convertSubprocess($0, parentName: nil) }
-                : []
-            let namesByPid: [pid_t: String] = Dictionary(
-                allDescendants.map { ($0.pid, $0.displayName) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            // Ignore the shell (depth 0) and the main command process (depth 1);
-            // show only nested subprocesses triggered by the running command (depth >= 2).
-            let collected: [SubprocessInfo] = allDescendants
-                .filter { $0.depth >= 2 }
-                .map { proc in
-                    Self.withParentName(proc, parentName: namesByPid[proc.ppid])
+            let procName = rc == 0 ? String(cString: nameBuf) : nil
+            let cmdline = rc == 0 ? String(cString: cmdBuf) : nil
+
+            // Fast path: when tcgetpgrp == shellPid AND proc_listchildpids returned 0 direct children,
+            // fgPid == shellPid. Skip the expensive full PID tree + FD/socket/task scan completely.
+            let hasChildren = (fgPid > 0 && fgPid != shellPid) || cmdRunningSnapshot || hadSubprocesses || hadPorts
+            let collected: [SubprocessInfo]
+            let nextPorts: [UInt16]
+
+            if hasChildren {
+                let maxItems = Int(TCOSMOS_MAX_SUBPROCESSES)
+                var rawItems = [tcosmos_subprocess_info](
+                    repeating: tcosmos_subprocess_info(),
+                    count: maxItems
+                )
+                var count: Int = 0
+                let src = rawItems.withUnsafeMutableBufferPointer { buf in
+                    tcosmos_pty_subprocesses(fd, shellPid, buf.baseAddress, maxItems, &count)
                 }
-                .sorted { ($0.depth, $0.startTimeSec, $0.pid) < ($1.depth, $1.startTimeSec, $1.pid) }
+                let allDescendants: [SubprocessInfo] = src == 0
+                    ? rawItems.prefix(count).map { Self.convertSubprocess($0, parentName: nil) }
+                    : []
+
+                var portSet = Set<UInt16>()
+                for proc in allDescendants {
+                    for p in proc.listeningPorts {
+                        portSet.insert(p)
+                    }
+                }
+                nextPorts = portSet.sorted()
+
+                let namesByPid: [pid_t: String] = Dictionary(
+                    allDescendants.map { ($0.pid, $0.displayName) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                // Ignore the shell (depth 0) and the main command process (depth 1);
+                // show only nested subprocesses triggered by the running command (depth >= 2).
+                collected = allDescendants
+                    .filter { $0.depth >= 2 }
+                    .map { proc in
+                        Self.withParentName(proc, parentName: namesByPid[proc.ppid])
+                    }
+                    .sorted { ($0.depth, $0.startTimeSec, $0.pid) < ($1.depth, $1.startTimeSec, $1.pid) }
+            } else {
+                collected = []
+                nextPorts = []
+            }
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.isRefreshingSubprocesses = false
+                self.isRefreshingProcesses = false
                 guard self.state == .running, self.pid == shellPid else { return }
+
+                if includeActivityClassification {
+                    let classified = TabActivityClassifier.classify(
+                        processName: procName,
+                        cmdline: cmdline,
+                        title: titleSnapshot,
+                        commandRunning: self.commandRunning || (fgPid > 0 && fgPid != shellPid),
+                        serverListeningHint: serverHintSnapshot
+                    )
+                    if self.activityKind != classified {
+                        self.activityKind = classified
+                    }
+                    let summary: String? = {
+                        if classified == .idle { return nil }
+                        if let cmdline, !cmdline.isEmpty { return cmdline }
+                        if let procName, !procName.isEmpty { return procName }
+                        return classified.label
+                    }()
+                    if self.foregroundProcessSummary != summary {
+                        self.foregroundProcessSummary = summary
+                    }
+                }
+
+                if self.listeningPorts != nextPorts {
+                    self.listeningPorts = nextPorts
+                }
 
                 let now = Date()
                 let totalChars = self.ptyBaseOffset + self.ptyPlainOutput.count
@@ -350,11 +393,29 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                     }
                 }
 
-                if self.subprocesses != collected {
+                let shouldPublishSubprocesses: Bool
+                if self.isSubprocessLensExpanded {
+                    shouldPublishSubprocesses = (self.subprocesses != collected)
+                } else {
+                    shouldPublishSubprocesses = !Self.subprocessesMatchStructurally(self.subprocesses, collected)
+                }
+                if shouldPublishSubprocesses {
                     self.subprocesses = collected
                 }
             }
         }
+    }
+
+    public func refreshSubprocesses() {
+        refreshForegroundProcess(includeActivityClassification: false)
+    }
+
+    private static func subprocessesMatchStructurally(_ lhs: [SubprocessInfo], _ rhs: [SubprocessInfo]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) where !a.matchesStructurally(b) {
+            return false
+        }
+        return true
     }
 
     public func subprocessOutputSnapshot(for process: SubprocessInfo) async -> SubprocessOutputSnapshot {
@@ -488,7 +549,11 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
         let dir = cwd.path
         guard !dir.isEmpty else { return }
         let now = Date()
-        if !force && dir == lastGitCheckedPath && now.timeIntervalSince(lastGitCheckAt) < 3.5 {
+        let elapsed = now.timeIntervalSince(lastGitCheckAt)
+        // Avoid spawning duplicate `/usr/bin/git` subprocesses back-to-back (e.g. commandFinished + promptStart),
+        // and throttle periodic checks to 15s for the same directory.
+        let minInterval: TimeInterval = force ? 1.0 : 15.0
+        if dir == lastGitCheckedPath && elapsed < minInterval {
             return
         }
         lastGitCheckedPath = dir
@@ -520,15 +585,15 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     private func bumpActivity(byteCount: Int) {
         let impulse = min(1.0, log10(Double(byteCount) + 1.0) / 3.8)
         let next = min(1.0, max(activityLevel * 0.65 + impulse * 0.55, impulse))
-        if abs(next - activityLevel) > 0.01 {
+        if abs(next - activityLevel) > 0.03 {
             activityLevel = next
         }
         if decayTimer == nil {
-            decayTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let decayed = self.activityLevel * 0.80
-                    if decayed < 0.02 {
+                    let decayed = self.activityLevel * 0.65
+                    if decayed < 0.03 {
                         self.activityLevel = 0.0
                         self.decayTimer?.invalidate()
                         self.decayTimer = nil
@@ -537,6 +602,8 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                     }
                 }
             }
+            timer.tolerance = 0.06
+            decayTimer = timer
         }
     }
 
@@ -559,24 +626,24 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     }
 
     private func startReadLoop(fd: Int32) {
+        let coalescer = readCoalescer
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             var readBuf = [UInt8](repeating: 0, count: 16384)
             while true {
                 let n = Darwin.read(fd, &readBuf, readBuf.count)
                 if n > 0 {
                     let chunk = Data(readBuf[0..<n])
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if self.startupExcerpt.count < 16384 {
-                            let remaining = 16384 - self.startupExcerpt.count
-                            self.startupExcerpt.append(chunk.prefix(remaining))
+                    let (shouldSchedule, delay) = coalescer.append(chunk)
+                    if shouldSchedule {
+                        if delay <= 0 {
+                            DispatchQueue.main.async { [weak self] in
+                                self?.flushPendingPtyOutput()
+                            }
+                        } else {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                                self?.flushPendingPtyOutput()
+                            }
                         }
-                        self.parser.feed(chunk, into: self.buffer)
-                        self.bufferRevision = self.buffer.revision
-                        self.appendPlainPtyOutput(chunk)
-                        self.recordOutputActivity(byteCount: chunk.count, chunk: chunk)
-                        self.onOutputReceived?()
-                        self.onSessionUpdate?()
                     }
                 } else if n < 0 && errno == EINTR {
                     continue
@@ -585,6 +652,23 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
                 }
             }
         }
+    }
+
+    private func flushPendingPtyOutput() {
+        let batch = readCoalescer.drain()
+        guard !batch.isEmpty else { return }
+        if startupExcerpt.count < 16384 {
+            let remaining = 16384 - startupExcerpt.count
+            startupExcerpt.append(batch.prefix(remaining))
+        }
+        let prevRevision = buffer.revision
+        parser.feed(batch, into: buffer)
+        if buffer.revision != prevRevision {
+            bufferRevision = buffer.revision
+        }
+        appendPlainPtyOutput(batch)
+        recordOutputActivity(byteCount: batch.count, chunk: batch)
+        onOutputReceived?()
     }
 
     private func startWaitLoop(childPid: pid_t, onDiagnostic: @escaping @MainActor (DiagnosticEvent) -> Void) {
@@ -671,14 +755,20 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
     private func handleOscEvent(_ event: OscEvent) {
         switch event {
         case .titleChanged(let newTitle):
-            if !newTitle.isEmpty {
+            if !newTitle.isEmpty && newTitle != title {
                 title = newTitle
             }
         case .workingDirectoryChanged(let newPath):
             if !newPath.isEmpty {
                 oscConfirmedCwd = true
-                cwd = CwdState(path: newPath, source: .osc7)
-                refreshGitStatus(force: true)
+                let changed = newPath != cwd.path
+                if changed || cwd.source != .osc7 {
+                    cwd = CwdState(path: newPath, source: .osc7)
+                }
+                if changed {
+                    onSessionUpdate?()
+                    refreshGitStatus(force: true)
+                }
             }
         case .promptStart:
             commandRunning = false
@@ -728,6 +818,39 @@ public final class LiveTerminalSession: ObservableObject, Identifiable {
             ptyPlainOutput.removeFirst(dropCount)
             ptyBaseOffset += dropCount
         }
+    }
+}
+
+private final class PtyReadCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = Data()
+    private var flushScheduled = false
+    private var lastFlushUptime: TimeInterval = 0
+    private let minInterval: TimeInterval = 1.0 / 60.0
+
+    func append(_ chunk: Data) -> (shouldSchedule: Bool, delay: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        pending.append(chunk)
+        if flushScheduled {
+            return (false, 0)
+        }
+        flushScheduled = true
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastFlushUptime
+        let delay = elapsed >= minInterval ? 0 : (minInterval - elapsed)
+        return (true, delay)
+    }
+
+    func drain() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        flushScheduled = false
+        lastFlushUptime = ProcessInfo.processInfo.systemUptime
+        if pending.isEmpty { return Data() }
+        let out = pending
+        pending.removeAll(keepingCapacity: true)
+        return out
     }
 }
 

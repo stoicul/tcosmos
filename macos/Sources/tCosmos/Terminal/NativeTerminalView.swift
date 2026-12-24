@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 public struct NativeTerminalView: NSViewRepresentable {
@@ -106,7 +107,7 @@ public struct NativeTerminalView: NSViewRepresentable {
             nsView.selectionEnd = nil
             nsView.resetBlockHoverAndStickyState()
         }
-        applyProps(to: viewOrSelf(nsView))
+        let propsVisualChanged = applyProps(to: nsView)
         if sessionChanged {
             nsView.scheduleGridResize()
         }
@@ -120,17 +121,34 @@ public struct NativeTerminalView: NSViewRepresentable {
                 nsView.window?.makeFirstResponder(nsView)
             }
         }
-        nsView.syncViewportMetadata()
-        nsView.needsDisplay = true
+        let focusChanged = nsView.updateFocusedHint(isFocused)
+        let revisionChanged = nsView.consumeBufferRevision(session.buffer.revision)
+        if sessionChanged || revisionChanged {
+            nsView.syncViewportMetadata()
+        }
+        if sessionChanged || propsVisualChanged || focusChanged || revisionChanged {
+            nsView.needsDisplay = true
+        }
     }
 
-    private func viewOrSelf(_ v: TerminalCanvasNSView) -> TerminalCanvasNSView { v }
-
-    private func applyProps(to view: TerminalCanvasNSView) {
-        view.theme = theme
-        view.textColorOverride = textColorOverride
-        view.updateFont(family: fontFamily, size: fontSize, lineHeight: lineHeight)
-        view.cursorStyle = cursorStyle
+    @discardableResult
+    private func applyProps(to view: TerminalCanvasNSView) -> Bool {
+        var visualChanged = false
+        if view.theme.id != theme.id {
+            view.theme = theme
+            visualChanged = true
+        }
+        if view.textColorOverride != textColorOverride {
+            view.textColorOverride = textColorOverride
+            visualChanged = true
+        }
+        if view.updateFont(family: fontFamily, size: fontSize, lineHeight: lineHeight) {
+            visualChanged = true
+        }
+        if view.cursorStyle != cursorStyle {
+            view.cursorStyle = cursorStyle
+            visualChanged = true
+        }
         view.cursorBlink = cursorBlink
         view.copyOnSelect = copyOnSelect
         view.confirmMultilinePaste = confirmMultilinePaste
@@ -146,7 +164,10 @@ public struct NativeTerminalView: NSViewRepresentable {
         view.onStickyBlockChanged = onStickyBlockChanged
         view.onHoveredLinkChanged = onHoveredLinkChanged
         view.onSendInputData = onSendInputData
-        view.updateSearch(query: searchQuery, step: searchStep)
+        if view.updateSearch(query: searchQuery, step: searchStep) {
+            visualChanged = true
+        }
+        return visualChanged
     }
 }
 
@@ -187,6 +208,10 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
     private var boldFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .bold)
     private var italicFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private var boldItalicFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .bold)
+    private var asciiGlyphsRegular: [CGGlyph] = Array(repeating: 0, count: 128)
+    private var asciiGlyphsBold: [CGGlyph] = Array(repeating: 0, count: 128)
+    private var asciiGlyphsItalic: [CGGlyph] = Array(repeating: 0, count: 128)
+    private var asciiGlyphsBoldItalic: [CGGlyph] = Array(repeating: 0, count: 128)
     private var cellWidth: CGFloat = 8
     private var cellHeight: CGFloat = 17
     private var rawLineHeight: CGFloat = 16
@@ -196,6 +221,11 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
     private var lastLineHeight: Double = 0
     private var lastSearchStep: Int = 0
     private var activeMatchIndex: Int = 0
+    private var lastRenderedBufferRevision: UInt64 = .max
+    private var lastIsFocusedHint: Bool = false
+    private var colorSwatchCacheRevision: UInt64 = .max
+    private var colorSwatchCache: [Int: [DetectedColorSwatch]] = [:]
+    private var windowObservers: [NSObjectProtocol] = []
     private var markedTextStorage = NSMutableAttributedString()
     private var cursorBlinkOn: Bool = true
     private var blinkTimer: Timer?
@@ -218,18 +248,54 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        updateFont(family: "SF Mono", size: 13, lineHeight: 1.25)
-        restartBlinkTimer()
+        _ = updateFont(family: "SF Mono", size: 13, lineHeight: 1.25)
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
-        updateFont(family: "SF Mono", size: 13, lineHeight: 1.25)
-        restartBlinkTimer()
+        _ = updateFont(family: "SF Mono", size: 13, lineHeight: 1.25)
     }
 
     deinit {
         blinkTimer?.invalidate()
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    public func consumeBufferRevision(_ revision: UInt64) -> Bool {
+        if revision != lastRenderedBufferRevision {
+            lastRenderedBufferRevision = revision
+            return true
+        }
+        return false
+    }
+
+    public func updateFocusedHint(_ focused: Bool) -> Bool {
+        let changed = focused != lastIsFocusedHint
+        lastIsFocusedHint = focused
+        refreshBlinkTimerState()
+        return changed
+    }
+
+    public override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            cursorBlinkOn = true
+            refreshBlinkTimerState()
+            invalidateCursorRect()
+        }
+        return ok
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            cursorBlinkOn = true
+            refreshBlinkTimerState()
+            invalidateCursorRect()
+        }
+        return ok
     }
 
     public override func updateTrackingAreas() {
@@ -338,38 +404,79 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
     }
 
+    private var shouldBlinkNow: Bool {
+        guard cursorBlink,
+              let win = window,
+              win.isKeyWindow,
+              win.occlusionState.contains(.visible),
+              win.firstResponder === self else {
+            return false
+        }
+        return true
+    }
+
+    private func cursorDirtyRect() -> CGRect {
+        guard let buffer = session?.buffer else { return bounds }
+        let padX: CGFloat = 12
+        let padY: CGFloat = 6
+        let cx = padX + CGFloat(buffer.cursorX) * cellWidth
+        let cy = padY + CGFloat(buffer.cursorY) * cellHeight
+        return CGRect(x: cx - 2, y: cy - 2, width: cellWidth + 4, height: cellHeight + 4)
+    }
+
+    private func invalidateCursorRect() {
+        setNeedsDisplay(cursorDirtyRect())
+    }
+
     private func restartBlinkTimer() {
         blinkTimer?.invalidate()
+        blinkTimer = nil
         cursorBlinkOn = true
-        guard cursorBlink else {
-            needsDisplay = true
-            return
-        }
-        blinkTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            if self.window?.firstResponder === self {
+        invalidateCursorRect()
+        refreshBlinkTimerState()
+    }
+
+    public func refreshBlinkTimerState() {
+        if shouldBlinkNow {
+            guard blinkTimer == nil else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                guard self.shouldBlinkNow else {
+                    self.refreshBlinkTimerState()
+                    return
+                }
                 self.cursorBlinkOn.toggle()
-                self.needsDisplay = true
-            } else if !self.cursorBlinkOn {
-                self.cursorBlinkOn = true
-                self.needsDisplay = true
+                self.invalidateCursorRect()
+            }
+            timer.tolerance = 0.08
+            blinkTimer = timer
+        } else {
+            if blinkTimer != nil {
+                blinkTimer?.invalidate()
+                blinkTimer = nil
+            }
+            if !cursorBlinkOn {
+                cursorBlinkOn = true
+                invalidateCursorRect()
             }
         }
     }
 
-    public func updateSearch(query: String, step: Int) {
+    @discardableResult
+    public func updateSearch(query: String, step: Int) -> Bool {
         let queryChanged = query != searchQuery
         let stepChanged = step != lastSearchStep
         searchQuery = query
         lastSearchStep = step
+        guard queryChanged || stepChanged else { return false }
         guard !query.isEmpty, let buffer = session?.buffer else {
             activeMatchIndex = 0
-            return
+            return true
         }
         let matches = buffer.search(query: query)
         guard !matches.isEmpty else {
             activeMatchIndex = 0
-            return
+            return true
         }
         if queryChanged {
             activeMatchIndex = matches.count - 1
@@ -382,6 +489,7 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         if queryChanged || stepChanged {
             scrollToRow(matches[activeMatchIndex].row)
         }
+        return true
     }
 
     private func scrollToRow(_ absRow: Int) {
@@ -397,8 +505,9 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
     }
 
-    public func updateFont(family: String, size: Double, lineHeight: Double) {
-        guard family != lastFontFamily || size != lastFontSize || lineHeight != lastLineHeight else { return }
+    @discardableResult
+    public func updateFont(family: String, size: Double, lineHeight: Double) -> Bool {
+        guard family != lastFontFamily || size != lastFontSize || lineHeight != lastLineHeight else { return false }
         lastFontFamily = family
         lastFontSize = size
         lastLineHeight = lineHeight
@@ -416,12 +525,27 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         boldFont = NSFontManager.shared.convert(candidate, toHaveTrait: .boldFontMask)
         italicFont = NSFontManager.shared.convert(candidate, toHaveTrait: .italicFontMask)
         boldItalicFont = NSFontManager.shared.convert(boldFont, toHaveTrait: .italicFontMask)
+        asciiGlyphsRegular = Self.buildAsciiGlyphTable(for: baseFont)
+        asciiGlyphsBold = Self.buildAsciiGlyphTable(for: boldFont)
+        asciiGlyphsItalic = Self.buildAsciiGlyphTable(for: italicFont)
+        asciiGlyphsBoldItalic = Self.buildAsciiGlyphTable(for: boldItalicFont)
 
         let advance = ("W" as NSString).size(withAttributes: [.font: baseFont])
         cellWidth = max(5, ceil(advance.width))
         rawLineHeight = ceil(baseFont.ascender - baseFont.descender + baseFont.leading)
         cellHeight = max(rawLineHeight, ceil(cgSize * CGFloat(max(1.0, lineHeight))))
         recomputePtyGridSize()
+        return true
+    }
+
+    private static func buildAsciiGlyphTable(for font: NSFont) -> [CGGlyph] {
+        var chars = [UniChar](repeating: 0, count: 128)
+        for i in 0..<128 {
+            chars[i] = UniChar(i)
+        }
+        var glyphs = [CGGlyph](repeating: 0, count: 128)
+        CTFontGetGlyphsForCharacters(font as CTFont, &chars, &glyphs, 128)
+        return glyphs
     }
 
     public override func setFrameSize(_ newSize: NSSize) {
@@ -436,6 +560,29 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+        if let win = window {
+            let names: [NSNotification.Name] = [
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didResignKeyNotification,
+                NSWindow.didChangeOcclusionStateNotification,
+            ]
+            for name in names {
+                let token = NotificationCenter.default.addObserver(
+                    forName: name,
+                    object: win,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.refreshBlinkTimerState()
+                    self?.invalidateCursorRect()
+                }
+                windowObservers.append(token)
+            }
+        }
+        refreshBlinkTimerState()
         scheduleGridResize()
     }
 
@@ -464,7 +611,7 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         super.draw(dirtyRect)
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        ctx.clear(bounds)
+        ctx.clear(dirtyRect)
         guard let session else { return }
 
         let buffer = session.buffer
@@ -477,8 +624,16 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         let topAbsRow = max(0, totalLines - buffer.rows - clampedOffset)
         let bottomAbsRow = topAbsRow + buffer.rows - 1
 
+        let firstVisualRow = max(0, Int(floor((dirtyRect.minY - padY) / cellHeight)))
+        let lastVisualRow = min(buffer.rows - 1, Int(ceil((dirtyRect.maxY - padY) / cellHeight)))
+
+        if colorSwatchCacheRevision != buffer.revision {
+            colorSwatchCache.removeAll(keepingCapacity: true)
+            colorSwatchCacheRevision = buffer.revision
+        }
+
         // Draw OSC 133 left-gutter command status rails and subtle hover tint.
-        if !buffer.isAlternateScreen && !buffer.commandBlocks.isEmpty {
+        if !buffer.isAlternateScreen && !buffer.commandBlocks.isEmpty && (dirtyRect.minX < padX + 2 || hoveredBlockId != nil) {
             for block in buffer.commandBlocks {
                 let bStart = block.promptRow
                 let bEnd = block.endRow ?? (block.isRunning ? max(bStart, totalLines - 1) : bStart)
@@ -487,6 +642,7 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
                 let visStart = max(0, bStart - topAbsRow)
                 let visEnd = min(buffer.rows - 1, bEnd - topAbsRow)
                 guard visEnd >= visStart else { continue }
+                if visEnd < firstVisualRow || visStart > lastVisualRow { continue }
 
                 let railY = padY + CGFloat(visStart) * cellHeight + 2
                 let railH = max(4, CGFloat(visEnd - visStart + 1) * cellHeight - 4)
@@ -499,30 +655,34 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
                         width: max(0, bounds.width - 20),
                         height: CGFloat(visEnd - visStart + 1) * cellHeight
                     )
-                    ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(0.045).cgColor)
-                    ctx.fill(hoverBgRect)
-                }
-
-                let railColor: NSColor
-                if block.isRunning {
-                    railColor = theme.accent.nsColor.withAlphaComponent(isHovered ? 1.0 : 0.92)
-                } else if let code = block.exitCode {
-                    if code == 0 {
-                        railColor = NSColor(srgbRed: 0.29, green: 0.87, blue: 0.50, alpha: isHovered ? 1.0 : 0.68)
-                    } else {
-                        railColor = NSColor(srgbRed: 0.97, green: 0.44, blue: 0.44, alpha: isHovered ? 1.0 : 0.92)
+                    if hoverBgRect.intersects(dirtyRect) {
+                        ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(0.045).cgColor)
+                        ctx.fill(hoverBgRect)
                     }
-                } else if block.hasExecuted {
-                    railColor = theme.accent.nsColor.withAlphaComponent(isHovered ? 0.85 : 0.45)
-                } else {
-                    railColor = effectiveForeground.withAlphaComponent(isHovered ? 0.36 : 0.16)
                 }
 
                 let railRect = CGRect(x: 4, y: railY, width: 3, height: railH)
-                let railPath = CGPath(roundedRect: railRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-                ctx.addPath(railPath)
-                ctx.setFillColor(railColor.cgColor)
-                ctx.fillPath()
+                if railRect.intersects(dirtyRect) {
+                    let railColor: NSColor
+                    if block.isRunning {
+                        railColor = theme.accent.nsColor.withAlphaComponent(isHovered ? 1.0 : 0.92)
+                    } else if let code = block.exitCode {
+                        if code == 0 {
+                            railColor = NSColor(srgbRed: 0.29, green: 0.87, blue: 0.50, alpha: isHovered ? 1.0 : 0.68)
+                        } else {
+                            railColor = NSColor(srgbRed: 0.97, green: 0.44, blue: 0.44, alpha: isHovered ? 1.0 : 0.92)
+                        }
+                    } else if block.hasExecuted {
+                        railColor = theme.accent.nsColor.withAlphaComponent(isHovered ? 0.85 : 0.45)
+                    } else {
+                        railColor = effectiveForeground.withAlphaComponent(isHovered ? 0.36 : 0.16)
+                    }
+
+                    let railPath = CGPath(roundedRect: railRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+                    ctx.addPath(railPath)
+                    ctx.setFillColor(railColor.cgColor)
+                    ctx.fillPath()
+                }
             }
         }
 
@@ -536,88 +696,176 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
             ? searchMatches[activeMatchIndex]
             : nil
         let textVerticalOffset = max(0, (cellHeight - rawLineHeight) * 0.5)
+        let defaultFg = effectiveForeground
+        let defaultBg = theme.background.nsColor
+        let selectionBg = theme.selection.nsColor
+        let activeSearchBg = NSColor.systemOrange.withAlphaComponent(0.65)
+        let searchHitBg = NSColor.systemYellow.withAlphaComponent(0.30)
+        let hyperlinkColor = theme.accent.nsColor.withAlphaComponent(0.45).cgColor
 
-        for visualRow in 0..<buffer.rows {
-            let absRow = topAbsRow + visualRow
-            let cells = buffer.line(atAbsoluteRow: absRow)
-            let y = padY + CGFloat(visualRow) * cellHeight
-            let lineCount = min(cells.count, buffer.cols)
-            let lineStr = String(cells[0..<lineCount].map(\.char))
-            let colorSwatches = TerminalPatternDetector.detectColors(in: lineStr)
+        if firstVisualRow <= lastVisualRow {
+            var runGlyphs: [CGGlyph] = []
+            var runPositions: [CGPoint] = []
+            runGlyphs.reserveCapacity(buffer.cols)
+            runPositions.reserveCapacity(buffer.cols)
 
-            for col in 0..<lineCount {
-                let cell = cells[col]
-                let x = padX + CGFloat(col) * cellWidth
-                let cellRect = CGRect(x: x, y: y, width: cellWidth, height: cellHeight)
+            for visualRow in firstVisualRow...lastVisualRow {
+                let absRow = topAbsRow + visualRow
+                let cells = buffer.line(atAbsoluteRow: absRow)
+                let y = padY + CGFloat(visualRow) * cellHeight
+                let lineCount = min(cells.count, buffer.cols)
+                if lineCount == 0 { continue }
 
-                let isSelected: Bool = {
-                    guard let (selA, selB) = selectionRange else { return false }
-                    let pt = GridPoint(row: absRow, col: col)
-                    return pt >= selA && pt <= selB
-                }()
-
-                let isActiveSearchHit = activeMatch.map {
-                    $0.row == absRow && col >= $0.col && col < ($0.col + searchQuery.count)
-                } ?? false
-
-                let isSearchHit = !isActiveSearchHit && !searchMatches.isEmpty && searchMatches.contains {
-                    $0.row == absRow && col >= $0.col && col < ($0.col + searchQuery.count)
-                }
-
-                var fgColor = resolveColor(cell.fg, isForeground: true)
-                var bgColor = resolveColor(cell.bg, isForeground: false)
-
-                if cell.attrs.contains(.inverse) {
-                    let prevFg = fgColor ?? effectiveForeground
-                    let prevBg = bgColor ?? theme.background.nsColor
-                    fgColor = prevBg
-                    bgColor = prevFg
-                }
-                if isSelected {
-                    bgColor = theme.selection.nsColor
-                } else if isActiveSearchHit {
-                    bgColor = NSColor.systemOrange.withAlphaComponent(0.65)
-                } else if isSearchHit {
-                    bgColor = NSColor.systemYellow.withAlphaComponent(0.30)
-                }
-
-                if let bg = bgColor {
-                    ctx.setFillColor(bg.cgColor)
-                    ctx.fill(cellRect)
-                }
-
-                if cell.char != " " {
-                    var finalFg = fgColor ?? effectiveForeground
-                    if cell.attrs.contains(.dim) {
-                        finalFg = finalFg.withAlphaComponent(0.58)
-                    }
-                    let drawnAsVector: Bool = {
-                        guard cell.char.unicodeScalars.count == 1,
-                              let scalar = cell.char.unicodeScalars.first?.value else {
-                            return false
-                        }
-                        return TerminalVectorGlyphs.draw(
-                            scalar: scalar,
-                            in: cellRect,
-                            color: finalFg,
-                            context: ctx
-                        )
+                // Pass 1: Batched background fills
+                var bgRunStart = -1
+                var bgRunColor: NSColor? = nil
+                for col in 0..<lineCount {
+                    let cell = cells[col]
+                    let isSelected: Bool = {
+                        guard let (selA, selB) = selectionRange else { return false }
+                        let pt = GridPoint(row: absRow, col: col)
+                        return pt >= selA && pt <= selB
                     }()
+                    let isActiveSearchHit = activeMatch.map {
+                        $0.row == absRow && col >= $0.col && col < ($0.col + searchQuery.count)
+                    } ?? false
+                    let isSearchHit = !isActiveSearchHit && !searchMatches.isEmpty && searchMatches.contains {
+                        $0.row == absRow && col >= $0.col && col < ($0.col + searchQuery.count)
+                    }
 
-                    if !drawnAsVector {
-                        let font: NSFont
+                    var bgColor = resolveColor(cell.bg, isForeground: false)
+                    if cell.attrs.contains(.inverse) {
+                        bgColor = resolveColor(cell.fg, isForeground: true) ?? defaultFg
+                    }
+                    if isSelected {
+                        bgColor = selectionBg
+                    } else if isActiveSearchHit {
+                        bgColor = activeSearchBg
+                    } else if isSearchHit {
+                        bgColor = searchHitBg
+                    }
+
+                    if let bg = bgColor {
+                        if let currentBg = bgRunColor, currentBg == bg {
+                            // Extend current background run
+                        } else {
+                            if let currentBg = bgRunColor, bgRunStart >= 0 {
+                                ctx.setFillColor(currentBg.cgColor)
+                                ctx.fill(CGRect(
+                                    x: padX + CGFloat(bgRunStart) * cellWidth,
+                                    y: y,
+                                    width: CGFloat(col - bgRunStart) * cellWidth,
+                                    height: cellHeight
+                                ))
+                            }
+                            bgRunStart = col
+                            bgRunColor = bg
+                        }
+                    } else if let currentBg = bgRunColor, bgRunStart >= 0 {
+                        ctx.setFillColor(currentBg.cgColor)
+                        ctx.fill(CGRect(
+                            x: padX + CGFloat(bgRunStart) * cellWidth,
+                            y: y,
+                            width: CGFloat(col - bgRunStart) * cellWidth,
+                            height: cellHeight
+                        ))
+                        bgRunStart = -1
+                        bgRunColor = nil
+                    }
+                }
+                if let currentBg = bgRunColor, bgRunStart >= 0 {
+                    ctx.setFillColor(currentBg.cgColor)
+                    ctx.fill(CGRect(
+                        x: padX + CGFloat(bgRunStart) * cellWidth,
+                        y: y,
+                        width: CGFloat(lineCount - bgRunStart) * cellWidth,
+                        height: cellHeight
+                    ))
+                }
+
+                // Pass 2: Batched CoreText glyph runs (exact cell-grid alignment) + vector/Unicode fallback
+                var runStyleKey: UInt8 = 255
+                var runColor: NSColor? = nil
+
+                func flushGlyphRun() {
+                    guard !runGlyphs.isEmpty, let color = runColor else { return }
+                    let font = fontForStyleKey(runStyleKey)
+                    ctx.saveGState()
+                    ctx.setFillColor(color.cgColor)
+                    ctx.setTextDrawingMode(.fill)
+                    ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+                    CTFontDrawGlyphs(font as CTFont, &runGlyphs, &runPositions, runGlyphs.count, ctx)
+                    ctx.restoreGState()
+                    runGlyphs.removeAll(keepingCapacity: true)
+                    runPositions.removeAll(keepingCapacity: true)
+                }
+
+                for col in 0..<lineCount {
+                    let cell = cells[col]
+                    let x = padX + CGFloat(col) * cellWidth
+
+                    if cell.char != " " {
+                        var fgColor = resolveColor(cell.fg, isForeground: true)
+                        if cell.attrs.contains(.inverse) {
+                            fgColor = resolveColor(cell.bg, isForeground: false) ?? defaultBg
+                        }
+                        var finalFg = fgColor ?? defaultFg
+                        if cell.attrs.contains(.dim) {
+                            finalFg = finalFg.withAlphaComponent(0.58)
+                        }
+
+                        let singleScalar: UInt32? = (cell.char.unicodeScalars.count == 1)
+                            ? cell.char.unicodeScalars.first?.value
+                            : nil
+
+                        if let scalar = singleScalar, scalar >= 0x2500 {
+                            let cellRect = CGRect(x: x, y: y, width: cellWidth, height: cellHeight)
+                            if TerminalVectorGlyphs.draw(
+                                scalar: scalar,
+                                in: cellRect,
+                                color: finalFg,
+                                context: ctx
+                            ) {
+                                continue
+                            }
+                        }
+
                         let isBold = cell.attrs.contains(.bold)
                         let isItalic = cell.attrs.contains(.italic)
-                        if isBold && isItalic {
-                            font = boldItalicFont
-                        } else if isBold {
-                            font = boldFont
-                        } else if isItalic {
-                            font = italicFont
-                        } else {
-                            font = baseFont
+                        let styleKey: UInt8 = (isBold ? 1 : 0) | (isItalic ? 2 : 0)
+
+                        if let scalar = singleScalar, scalar >= 33, scalar < 127 {
+                            let glyph = asciiGlyph(for: Int(scalar), styleKey: styleKey)
+                            if glyph != 0 {
+                                if styleKey != runStyleKey || runColor != finalFg {
+                                    flushGlyphRun()
+                                    runStyleKey = styleKey
+                                    runColor = finalFg
+                                }
+                                let font = fontForStyleKey(styleKey)
+                                let baselineY = y + textVerticalOffset + font.ascender
+                                runGlyphs.append(glyph)
+                                runPositions.append(CGPoint(x: x, y: -baselineY))
+
+                                if cell.attrs.contains(.underline) {
+                                    ctx.setFillColor(finalFg.cgColor)
+                                    ctx.fill(CGRect(x: x, y: baselineY + 1.5, width: cellWidth, height: 1.0))
+                                }
+                                if cell.attrs.contains(.strikethrough) {
+                                    ctx.setFillColor(finalFg.cgColor)
+                                    ctx.fill(CGRect(x: x, y: y + cellHeight * 0.5, width: cellWidth, height: 1.0))
+                                }
+                                if cell.hyperlinkId != 0 {
+                                    ctx.setFillColor(hyperlinkColor)
+                                    ctx.fill(CGRect(x: x, y: y + cellHeight - 1.5, width: cellWidth, height: 1.0))
+                                }
+                                continue
+                            }
                         }
 
+                        // Non-ASCII / fallback font / emoji / combining cluster
+                        flushGlyphRun()
+                        let font = fontForStyleKey(styleKey)
                         var attrs: [NSAttributedString.Key: Any] = [
                             .font: font,
                             .foregroundColor: finalFg,
@@ -631,48 +879,51 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
                         let str = String(cell.char) as NSString
                         str.draw(at: CGPoint(x: x, y: y + textVerticalOffset), withAttributes: attrs)
                     }
+
+                    if cell.hyperlinkId != 0 {
+                        ctx.setFillColor(hyperlinkColor)
+                        ctx.fill(CGRect(x: x, y: y + cellHeight - 1.5, width: cellWidth, height: 1.0))
+                    }
+                }
+                flushGlyphRun()
+
+                // Pass 3: Hyperlink underlines for spaces + hovered link + cached color swatches
+                if let hl = hoveredLink, hl.row == absRow {
+                    let sCol = max(0, hl.startCol)
+                    let eCol = min(lineCount - 1, hl.endCol)
+                    if sCol <= eCol {
+                        let ulX = padX + CGFloat(sCol) * cellWidth
+                        let ulW = CGFloat(eCol - sCol + 1) * cellWidth
+                        ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(commandKeyHeld ? 1.0 : 0.72).cgColor)
+                        ctx.fill(CGRect(x: ulX, y: y + cellHeight - 2.0, width: ulW, height: 1.5))
+                    }
                 }
 
-                if cell.hyperlinkId != 0 {
-                    ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(0.45).cgColor)
-                    ctx.fill(CGRect(x: x, y: y + cellHeight - 1.5, width: cellWidth, height: 1.0))
-                }
-            }
-
-            if let hl = hoveredLink, hl.row == absRow {
-                let sCol = max(0, hl.startCol)
-                let eCol = min(lineCount - 1, hl.endCol)
-                if sCol <= eCol {
-                    let ulX = padX + CGFloat(sCol) * cellWidth
-                    let ulW = CGFloat(eCol - sCol + 1) * cellWidth
-                    ctx.setFillColor(theme.accent.nsColor.withAlphaComponent(commandKeyHeld ? 1.0 : 0.72).cgColor)
-                    ctx.fill(CGRect(x: ulX, y: y + cellHeight - 2.0, width: ulW, height: 1.5))
-                }
-            }
-
-            for swatch in colorSwatches {
-                let sCol = max(0, swatch.startCol)
-                let eCol = min(lineCount - 1, swatch.endCol)
-                if sCol <= eCol {
-                    let ulX = padX + CGFloat(sCol) * cellWidth
-                    let ulW = CGFloat(eCol - sCol + 1) * cellWidth
-                    ctx.setFillColor(swatch.nsColor.cgColor)
-                    ctx.fill(CGRect(x: ulX, y: y + cellHeight - 2.0, width: ulW, height: 2.0))
-
-                    // When preceded by a whitespace cell, paint a crisp inline color chip inside it.
-                    if sCol > 0 && cells[sCol - 1].char == " " {
-                        let chipSize = min(8.0, max(5.5, cellWidth - 1.5))
-                        let chipX = padX + CGFloat(sCol - 1) * cellWidth + (cellWidth - chipSize) * 0.5
-                        let chipY = y + (cellHeight - chipSize) * 0.5
-                        let chipRect = CGRect(x: chipX, y: chipY, width: chipSize, height: chipSize)
-                        let chipPath = CGPath(roundedRect: chipRect, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
-                        ctx.addPath(chipPath)
+                let colorSwatches = cachedColorSwatches(forAbsRow: absRow, cells: cells, lineCount: lineCount)
+                for swatch in colorSwatches {
+                    let sCol = max(0, swatch.startCol)
+                    let eCol = min(lineCount - 1, swatch.endCol)
+                    if sCol <= eCol {
+                        let ulX = padX + CGFloat(sCol) * cellWidth
+                        let ulW = CGFloat(eCol - sCol + 1) * cellWidth
                         ctx.setFillColor(swatch.nsColor.cgColor)
-                        ctx.fillPath()
-                        ctx.addPath(chipPath)
-                        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor)
-                        ctx.setLineWidth(0.75)
-                        ctx.strokePath()
+                        ctx.fill(CGRect(x: ulX, y: y + cellHeight - 2.0, width: ulW, height: 2.0))
+
+                        // When preceded by a whitespace cell, paint a crisp inline color chip inside it.
+                        if sCol > 0 && cells[sCol - 1].char == " " {
+                            let chipSize = min(8.0, max(5.5, cellWidth - 1.5))
+                            let chipX = padX + CGFloat(sCol - 1) * cellWidth + (cellWidth - chipSize) * 0.5
+                            let chipY = y + (cellHeight - chipSize) * 0.5
+                            let chipRect = CGRect(x: chipX, y: chipY, width: chipSize, height: chipSize)
+                            let chipPath = CGPath(roundedRect: chipRect, cornerWidth: 2.0, cornerHeight: 2.0, transform: nil)
+                            ctx.addPath(chipPath)
+                            ctx.setFillColor(swatch.nsColor.cgColor)
+                            ctx.fillPath()
+                            ctx.addPath(chipPath)
+                            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor)
+                            ctx.setLineWidth(0.75)
+                            ctx.strokePath()
+                        }
                     }
                 }
             }
@@ -686,90 +937,97 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
                 width: CGFloat(buffer.cols) * cellWidth,
                 height: CGFloat(buffer.rows) * cellHeight
             )
-            ctx.saveGState()
-            ctx.clip(to: viewportRect)
-            for img in buffer.inlineImages {
-                let imgEndRow = img.anchorRow + img.rowSpan - 1
-                if imgEndRow < topAbsRow || img.anchorRow > bottomAbsRow { continue }
-
-                let nsImg: NSImage
-                if let cached = decodedImageCache[img.id] {
-                    nsImg = cached
-                } else if let created = NSImage(data: img.imageData) {
-                    decodedImageCache[img.id] = created
-                    if decodedImageCache.count > 32 {
-                        decodedImageCache.removeAll(keepingCapacity: true)
-                        decodedImageCache[img.id] = created
-                    }
-                    nsImg = created
-                } else {
-                    continue
-                }
-
-                let boxX = padX + CGFloat(img.anchorCol) * cellWidth
-                let boxY = padY + CGFloat(img.anchorRow - topAbsRow) * cellHeight
-                let boxW = CGFloat(img.colSpan) * cellWidth
-                let boxH = CGFloat(img.rowSpan) * cellHeight
-
-                let pxW = max(1.0, CGFloat(img.pixelWidth))
-                let pxH = max(1.0, CGFloat(img.pixelHeight))
-                let scale = min(boxW / pxW, boxH / pxH)
-                let drawW = pxW * scale
-                let drawH = pxH * scale
-                let drawRect = CGRect(x: boxX, y: boxY, width: drawW, height: drawH)
-
-                let bgPath = CGPath(roundedRect: drawRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            if viewportRect.intersects(dirtyRect) {
                 ctx.saveGState()
-                ctx.addPath(bgPath)
-                ctx.clip()
-                nsImg.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                ctx.clip(to: viewportRect)
+                for img in buffer.inlineImages {
+                    let imgEndRow = img.anchorRow + img.rowSpan - 1
+                    if imgEndRow < topAbsRow || img.anchorRow > bottomAbsRow { continue }
+
+                    let boxX = padX + CGFloat(img.anchorCol) * cellWidth
+                    let boxY = padY + CGFloat(img.anchorRow - topAbsRow) * cellHeight
+                    let boxW = CGFloat(img.colSpan) * cellWidth
+                    let boxH = CGFloat(img.rowSpan) * cellHeight
+                    let boxRect = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
+                    if !boxRect.intersects(dirtyRect) { continue }
+
+                    let nsImg: NSImage
+                    if let cached = decodedImageCache[img.id] {
+                        nsImg = cached
+                    } else if let created = NSImage(data: img.imageData) {
+                        decodedImageCache[img.id] = created
+                        if decodedImageCache.count > 32 {
+                            decodedImageCache.removeAll(keepingCapacity: true)
+                            decodedImageCache[img.id] = created
+                        }
+                        nsImg = created
+                    } else {
+                        continue
+                    }
+
+                    let pxW = max(1.0, CGFloat(img.pixelWidth))
+                    let pxH = max(1.0, CGFloat(img.pixelHeight))
+                    let scale = min(boxW / pxW, boxH / pxH)
+                    let drawW = pxW * scale
+                    let drawH = pxH * scale
+                    let drawRect = CGRect(x: boxX, y: boxY, width: drawW, height: drawH)
+
+                    let bgPath = CGPath(roundedRect: drawRect, cornerWidth: 4, cornerHeight: 4, transform: nil)
+                    ctx.saveGState()
+                    ctx.addPath(bgPath)
+                    ctx.clip()
+                    nsImg.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                    ctx.restoreGState()
+                }
                 ctx.restoreGState()
             }
-            ctx.restoreGState()
         }
 
         // Draw cursor when scrolled to live bottom.
         if clampedOffset == 0 && buffer.cursorVisible {
             let cx = padX + CGFloat(buffer.cursorX) * cellWidth
             let cy = padY + CGFloat(buffer.cursorY) * cellHeight
-            let isFirstResponder = window?.firstResponder === self
+            let cursorBounds = CGRect(x: cx - 1, y: cy - 1, width: cellWidth + 2, height: cellHeight + 2)
+            if cursorBounds.intersects(dirtyRect) {
+                let isActiveCursor = (window?.firstResponder === self) && (window?.isKeyWindow == true)
 
-            if !isFirstResponder {
-                let cursorRect = CGRect(x: cx, y: cy, width: cellWidth, height: cellHeight)
-                ctx.setStrokeColor(theme.cursor.nsColor.withAlphaComponent(0.7).cgColor)
-                ctx.setLineWidth(1.2)
-                ctx.stroke(cursorRect.insetBy(dx: 0.6, dy: 0.6))
-            } else if !cursorBlink || cursorBlinkOn {
-                ctx.setFillColor(theme.cursor.nsColor.withAlphaComponent(0.85).cgColor)
-                switch cursorStyle {
-                case .block:
+                if !isActiveCursor {
                     let cursorRect = CGRect(x: cx, y: cy, width: cellWidth, height: cellHeight)
-                    ctx.fill(cursorRect)
-                    // Draw character under block cursor in cursorText color for crisp legibility.
-                    let gridRow = buffer.cursorY
-                    let gridCol = buffer.cursorX
-                    let line = buffer.line(atAbsoluteRow: buffer.totalLinesCount - buffer.rows + gridRow)
-                    if gridCol < line.count, line[gridCol].char != " " {
-                        let chStr = String(line[gridCol].char) as NSString
-                        chStr.draw(
-                            at: CGPoint(x: cx, y: cy + textVerticalOffset),
-                            withAttributes: [
-                                .font: line[gridCol].attrs.contains(.bold) ? boldFont : baseFont,
-                                .foregroundColor: theme.cursorText.nsColor,
-                            ]
-                        )
+                    ctx.setStrokeColor(theme.cursor.nsColor.withAlphaComponent(0.7).cgColor)
+                    ctx.setLineWidth(1.2)
+                    ctx.stroke(cursorRect.insetBy(dx: 0.6, dy: 0.6))
+                } else if !cursorBlink || cursorBlinkOn {
+                    ctx.setFillColor(theme.cursor.nsColor.withAlphaComponent(0.85).cgColor)
+                    switch cursorStyle {
+                    case .block:
+                        let cursorRect = CGRect(x: cx, y: cy, width: cellWidth, height: cellHeight)
+                        ctx.fill(cursorRect)
+                        // Draw character under block cursor in cursorText color for crisp legibility.
+                        let gridRow = buffer.cursorY
+                        let gridCol = buffer.cursorX
+                        let line = buffer.line(atAbsoluteRow: buffer.totalLinesCount - buffer.rows + gridRow)
+                        if gridCol < line.count, line[gridCol].char != " " {
+                            let chStr = String(line[gridCol].char) as NSString
+                            chStr.draw(
+                                at: CGPoint(x: cx, y: cy + textVerticalOffset),
+                                withAttributes: [
+                                    .font: line[gridCol].attrs.contains(.bold) ? boldFont : baseFont,
+                                    .foregroundColor: theme.cursorText.nsColor,
+                                ]
+                            )
+                        }
+                    case .bar:
+                        ctx.fill(CGRect(x: cx, y: cy + 1, width: 2.0, height: cellHeight - 2))
+                    case .underline:
+                        ctx.fill(CGRect(x: cx, y: cy + cellHeight - 2.5, width: cellWidth, height: 2.0))
                     }
-                case .bar:
-                    ctx.fill(CGRect(x: cx, y: cy + 1, width: 2.0, height: cellHeight - 2))
-                case .underline:
-                    ctx.fill(CGRect(x: cx, y: cy + cellHeight - 2.5, width: cellWidth, height: 2.0))
                 }
             }
         }
 
         // Draw scrollbar minimap (command prompt/error ticks, search ticks, and scroll thumb).
         let hasMinimapTicks = !buffer.isAlternateScreen && (!buffer.commandBlocks.isEmpty || !searchMatches.isEmpty)
-        if maxOffset > 0 || hasMinimapTicks {
+        if (maxOffset > 0 || hasMinimapTicks) && dirtyRect.maxX >= bounds.width - 12 {
             let trackX = bounds.width - 8
             let trackW: CGFloat = 5
             let trackH = max(24, bounds.height - 12)
@@ -822,6 +1080,52 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
     }
 
+    private func fontForStyleKey(_ styleKey: UInt8) -> NSFont {
+        switch styleKey {
+        case 1: return boldFont
+        case 2: return italicFont
+        case 3: return boldItalicFont
+        default: return baseFont
+        }
+    }
+
+    private func asciiGlyph(for codePoint: Int, styleKey: UInt8) -> CGGlyph {
+        switch styleKey {
+        case 1: return asciiGlyphsBold[codePoint]
+        case 2: return asciiGlyphsItalic[codePoint]
+        case 3: return asciiGlyphsBoldItalic[codePoint]
+        default: return asciiGlyphsRegular[codePoint]
+        }
+    }
+
+    private func cachedColorSwatches(
+        forAbsRow absRow: Int,
+        cells: [TerminalCell],
+        lineCount: Int
+    ) -> [DetectedColorSwatch] {
+        if let cached = colorSwatchCache[absRow] {
+            return cached
+        }
+        // Fast pre-check before allocating a String or running regexes.
+        var mightContainColor = false
+        for i in 0..<lineCount {
+            let ch = cells[i].char
+            if ch == "#" || ch == "r" || ch == "R" {
+                mightContainColor = true
+                break
+            }
+        }
+        let result: [DetectedColorSwatch]
+        if mightContainColor {
+            let lineStr = String(cells[0..<lineCount].map(\.char))
+            result = TerminalPatternDetector.detectColors(in: lineStr)
+        } else {
+            result = []
+        }
+        colorSwatchCache[absRow] = result
+        return result
+    }
+
     private var effectiveForeground: NSColor {
         textColorOverride ?? theme.foreground.nsColor
     }
@@ -837,21 +1141,31 @@ public final class TerminalCanvasNSView: NSView, NSTextInputClient {
         }
     }
 
+    private static let xtermExtendedColors: [NSColor] = {
+        let levels: [CGFloat] = [0, 95, 135, 175, 215, 255].map { $0 / 255.0 }
+        var table: [NSColor] = []
+        table.reserveCapacity(240)
+        for i in 16..<256 {
+            if i < 232 {
+                let offset = i - 16
+                let rIdx = offset / 36
+                let gIdx = (offset % 36) / 6
+                let bIdx = offset % 6
+                table.append(NSColor(srgbRed: levels[rIdx], green: levels[gIdx], blue: levels[bIdx], alpha: 1.0))
+            } else {
+                let gray = CGFloat(8 + (i - 232) * 10) / 255.0
+                table.append(NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1.0))
+            }
+        }
+        return table
+    }()
+
     private func xterm256Color(_ index: UInt8) -> NSColor {
         let i = Int(index)
         if i < 16 {
             return theme.ansi[i].nsColor
         }
-        if i < 232 {
-            let offset = i - 16
-            let rIdx = offset / 36
-            let gIdx = (offset % 36) / 6
-            let bIdx = offset % 6
-            let levels: [CGFloat] = [0, 95, 135, 175, 215, 255].map { $0 / 255.0 }
-            return NSColor(srgbRed: levels[rIdx], green: levels[gIdx], blue: levels[bIdx], alpha: 1.0)
-        }
-        let gray = CGFloat(8 + (i - 232) * 10) / 255.0
-        return NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1.0)
+        return Self.xtermExtendedColors[i - 16]
     }
 
     // MARK: - Mouse, Context Menu & Scroll

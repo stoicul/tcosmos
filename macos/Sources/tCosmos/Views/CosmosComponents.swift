@@ -737,11 +737,13 @@ public struct CosmosOscProgressBar: View {
     public let progress: TerminalProgressState
     public let accentColor: Color
     public var height: CGFloat = 2.5
+    public var isPaused: Bool = false
 
-    public init(progress: TerminalProgressState, accentColor: Color, height: CGFloat = 2.5) {
+    public init(progress: TerminalProgressState, accentColor: Color, height: CGFloat = 2.5, isPaused: Bool = false) {
         self.progress = progress
         self.accentColor = accentColor
         self.height = height
+        self.isPaused = isPaused
     }
 
     private var barColor: Color {
@@ -759,7 +761,7 @@ public struct CosmosOscProgressBar: View {
                     .fill(barColor.opacity(0.16))
 
                 if progress.kind == .indeterminate {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
                         let period: TimeInterval = 1.35
                         let t = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
                         let segmentW = max(22, geo.size.width * 0.34)

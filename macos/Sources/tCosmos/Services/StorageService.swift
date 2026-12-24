@@ -1,7 +1,9 @@
 import Foundation
 
-public final class StorageService: Sendable {
+public final class StorageService: @unchecked Sendable {
     public let appSupportDirectory: URL
+    private let writeLock = NSLock()
+    private var lastSavedHashes: [String: Data] = [:]
 
     public init(appSupportDirectory: URL? = nil) {
         if let appSupportDirectory {
@@ -68,10 +70,19 @@ public final class StorageService: Sendable {
 
     private func save<T: Encodable>(_ value: T, filename: String) {
         do {
+            let data = try encoder.encode(value)
+            writeLock.lock()
+            let unchanged = (lastSavedHashes[filename] == data)
+            writeLock.unlock()
+            if unchanged {
+                return
+            }
             try FileManager.default.createDirectory(at: appSupportDirectory, withIntermediateDirectories: true)
             let url = appSupportDirectory.appendingPathComponent(filename)
-            let data = try encoder.encode(value)
             try data.write(to: url, options: .atomic)
+            writeLock.lock()
+            lastSavedHashes[filename] = data
+            writeLock.unlock()
         } catch {
             // Best-effort persistence on macOS storage write.
         }
