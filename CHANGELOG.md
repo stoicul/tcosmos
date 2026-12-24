@@ -10,6 +10,11 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ### macOS
 - *(None yet)*
 
+## [windows-v0.2.7] - 2026-12-25
+
+### Fixed
+- Fixed per-terminal command history not being saved or restored across restarts for PowerShell and Git Bash panes.
+
 ## [macos-v0.3.4] - 2026-12-24
 
 ### Changed

@@ -376,3 +376,276 @@ fn repeated_open_close_cycles_do_not_deadlock_or_leak_sessions() {
 
     assert_eq!(manager.active_session_count(), 0);
 }
+
+#[test]
+fn powershell51_persists_and_isolates_history_per_pane_across_restarts() {
+    let diag = DiagnosticRecorder::default();
+    let backend: Arc<dyn PtyBackend> = Arc::new(WindowsPtyBackend::new());
+    let manager = Arc::new(SessionManager::new(backend, diag));
+
+    let profiles = resolve_all_profiles(&ProfilesDocument::default());
+    let ps51 = profiles
+        .into_iter()
+        .find(|p| p.id == "local.powershell51" && p.available)
+        .expect("Windows PowerShell 5.1 must be discovered on Windows");
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "tcosmos_ps_hist_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let run_interactive = |pane_id: &str, commands: Vec<Vec<u8>>| -> String {
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let prompt_count = Arc::new(Mutex::new(0usize));
+        let out_c = Arc::clone(&output);
+        let prompt_c = Arc::clone(&prompt_count);
+        let mgr_ack = Arc::clone(&manager);
+
+        let req = LaunchRequest {
+            profile: ps51.clone(),
+            override_cwd: None,
+            override_env_mode: Some(EnvironmentBaseMode::Inherit),
+            extra_env_overlays: vec![],
+            extra_args: vec!["-NoLogo".into()],
+            recovery_mode: None,
+            size: TerminalSize { cols: 120, rows: 30 },
+            session_policy: SessionPolicy::default(),
+            shell_integration_dir: Some(temp_dir.clone()),
+            pane_id: Some(pane_id.to_string()),
+            history_dir: Some(temp_dir.clone()),
+        };
+
+        let created = manager
+            .create_session(
+                "hist-win".into(),
+                req,
+                vec![],
+                Arc::new(move |ev| match ev {
+                    SessionEvent::Output {
+                        session_id,
+                        end_offset,
+                        data,
+                    } => {
+                        out_c.lock().unwrap().extend_from_slice(&data);
+                        let _ = mgr_ack.ack_output("hist-win", &session_id, end_offset);
+                    }
+                    SessionEvent::Metadata { metadata, .. } => {
+                        if matches!(metadata, shell_adapters::OscMetadataEvent::CommandStart) {
+                            *prompt_c.lock().unwrap() += 1;
+                        }
+                    }
+                    _ => {}
+                }),
+            )
+            .expect("PowerShell 5.1 session should spawn");
+
+        let wait_for_prompts = |target: usize| {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                if *prompt_count.lock().unwrap() >= target {
+                    std::thread::sleep(Duration::from_millis(250));
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        };
+
+        assert!(
+            wait_for_prompts(1),
+            "expected initial PowerShell prompt (OSC 133;B); output: {}",
+            String::from_utf8_lossy(&output.lock().unwrap())
+        );
+
+        let mut expected = 1;
+        for cmd in commands {
+            manager
+                .write_input("hist-win", &created.session_id, cmd)
+                .expect("write input");
+            expected += 1;
+            assert!(
+                wait_for_prompts(expected),
+                "expected prompt #{expected}; output: {}",
+                String::from_utf8_lossy(&output.lock().unwrap())
+            );
+        }
+
+        // Simulate closing the tCosmos window (graceful ConPTY close without typing `exit`).
+        manager
+            .close_session("hist-win", &created.session_id, CloseMode::Graceful)
+            .expect("close session");
+
+        let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        text
+    };
+
+    // 1. Run a unique command in pane-a and close without `exit`.
+    let out1 = run_interactive("pane-hist-a", vec![b"Write-Output 'PANE_A_HIST_MARKER_777'\r".to_vec()]);
+    assert!(
+        out1.contains("PANE_A_HIST_MARKER_777"),
+        "expected command output in session 1: {out1}"
+    );
+
+    let hist_a = shell_adapters::pane_history_file_path(&temp_dir, "pane-hist-a", ShellKind::PowerShell51);
+    let hist_a_content = std::fs::read_to_string(&hist_a)
+        .unwrap_or_else(|e| panic!("expected per-pane history file at {}: {e}", hist_a.display()));
+    assert!(
+        hist_a_content.contains("PANE_A_HIST_MARKER_777"),
+        "expected saved history to contain command, got: {hist_a_content:?}"
+    );
+
+    // 2. Restart pane-a and press Up Arrow + Enter to verify recall across restart.
+    let out2 = run_interactive("pane-hist-a", vec![b"\x1b[A\r".to_vec()]);
+    assert!(
+        out2.contains("PANE_A_HIST_MARKER_777"),
+        "expected Up Arrow in restarted pane-a to recall saved command; output: {out2}"
+    );
+
+    // 3. Open a different pane-b and verify Up Arrow does NOT recall pane-a's command.
+    let out3 = run_interactive("pane-hist-b", vec![b"\x1b[A\r".to_vec()]);
+    assert!(
+        !out3.contains("PANE_A_HIST_MARKER_777"),
+        "pane-b must not inherit pane-a history; output: {out3}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn git_bash_persists_and_isolates_history_per_pane_across_restarts() {
+    let diag = DiagnosticRecorder::default();
+    let backend: Arc<dyn PtyBackend> = Arc::new(WindowsPtyBackend::new());
+    let manager = Arc::new(SessionManager::new(backend, diag));
+
+    let profiles = resolve_all_profiles(&ProfilesDocument::default());
+    let Some(git_bash) = profiles
+        .into_iter()
+        .find(|p| p.id == "local.gitbash" && p.available)
+    else {
+        return;
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "tcosmos_bash_hist_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let run_interactive = |pane_id: &str, commands: Vec<Vec<u8>>| -> String {
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let prompt_count = Arc::new(Mutex::new(0usize));
+        let out_c = Arc::clone(&output);
+        let prompt_c = Arc::clone(&prompt_count);
+        let mgr_ack = Arc::clone(&manager);
+
+        let req = LaunchRequest {
+            profile: git_bash.clone(),
+            override_cwd: None,
+            override_env_mode: Some(EnvironmentBaseMode::Inherit),
+            extra_env_overlays: vec![],
+            extra_args: vec![],
+            recovery_mode: None,
+            size: TerminalSize { cols: 120, rows: 30 },
+            session_policy: SessionPolicy::default(),
+            shell_integration_dir: Some(temp_dir.clone()),
+            pane_id: Some(pane_id.to_string()),
+            history_dir: Some(temp_dir.clone()),
+        };
+
+        let created = manager
+            .create_session(
+                "bash-hist-win".into(),
+                req,
+                vec![],
+                Arc::new(move |ev| match ev {
+                    SessionEvent::Output {
+                        session_id,
+                        end_offset,
+                        data,
+                    } => {
+                        out_c.lock().unwrap().extend_from_slice(&data);
+                        let _ = mgr_ack.ack_output("bash-hist-win", &session_id, end_offset);
+                    }
+                    SessionEvent::Metadata { metadata, .. } => {
+                        if matches!(metadata, shell_adapters::OscMetadataEvent::CommandStart) {
+                            *prompt_c.lock().unwrap() += 1;
+                        }
+                    }
+                    _ => {}
+                }),
+            )
+            .expect("Git Bash session should spawn");
+
+        let wait_for_prompts = |target: usize| {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                if *prompt_count.lock().unwrap() >= target {
+                    std::thread::sleep(Duration::from_millis(200));
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        };
+
+        assert!(
+            wait_for_prompts(1),
+            "expected initial Git Bash prompt (OSC 133;B); output: {}",
+            String::from_utf8_lossy(&output.lock().unwrap())
+        );
+
+        let mut expected = 1;
+        for cmd in commands {
+            manager
+                .write_input("bash-hist-win", &created.session_id, cmd)
+                .expect("write input");
+            expected += 1;
+            assert!(
+                wait_for_prompts(expected),
+                "expected bash prompt #{expected}; output: {}",
+                String::from_utf8_lossy(&output.lock().unwrap())
+            );
+        }
+
+        manager
+            .close_session("bash-hist-win", &created.session_id, CloseMode::Graceful)
+            .expect("close session");
+
+        let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        text
+    };
+
+    // 1. Run a unique command in bash pane-a and close without `exit`.
+    let out1 = run_interactive("pane-bash-a", vec![b"echo BASH_PANE_A_TOKEN_888\r".to_vec()]);
+    assert!(
+        out1.contains("BASH_PANE_A_TOKEN_888"),
+        "expected echo output in bash session 1: {out1}"
+    );
+
+    let hist_a = shell_adapters::pane_history_file_path(&temp_dir, "pane-bash-a", ShellKind::GitBash);
+    let hist_a_content = std::fs::read_to_string(&hist_a)
+        .unwrap_or_else(|e| panic!("expected Git Bash history file at {}: {e}", hist_a.display()));
+    assert!(
+        hist_a_content.contains("BASH_PANE_A_TOKEN_888"),
+        "expected saved bash history to contain command, got: {hist_a_content:?}"
+    );
+
+    // 2. Restart bash pane-a and verify `history` contains the saved command.
+    let out2 = run_interactive("pane-bash-a", vec![b"history\r".to_vec()]);
+    assert!(
+        out2.contains("BASH_PANE_A_TOKEN_888"),
+        "expected restarted bash pane-a to load saved history; output: {out2}"
+    );
+
+    // 3. Open a different bash pane-b and verify pane-a's command is not in its history.
+    let out3 = run_interactive("pane-bash-b", vec![b"history\r".to_vec()]);
+    assert!(
+        !out3.contains("BASH_PANE_A_TOKEN_888"),
+        "bash pane-b must not inherit pane-a history; output: {out3}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

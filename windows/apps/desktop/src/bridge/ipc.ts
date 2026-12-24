@@ -216,6 +216,7 @@ export const ipc = {
         extraEnvOverlays: request.extraEnvOverlays ?? [],
         extraArgs: request.extraArgs ?? [],
         recoveryMode: request.recoveryMode ?? null,
+        paneId: request.paneId ?? null,
         cols: request.cols,
         rows: request.rows,
       },

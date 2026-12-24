@@ -152,10 +152,11 @@ pub fn build_launch_plan(req: &LaunchRequest) -> Result<LaunchPlan, LaunchError>
         req.recovery_mode,
         None | Some(RecoveryMode::RetryOriginal)
     );
+    let mut isolated_history_applied = false;
     if integration_allowed {
         if let (Some(ref hist_base), Some(ref pane_id)) = (&req.history_dir, &req.pane_id) {
             if !pane_id.trim().is_empty() {
-                apply_isolated_history(
+                isolated_history_applied = apply_isolated_history(
                     req.profile.shell,
                     hist_base,
                     pane_id,
@@ -163,6 +164,19 @@ pub fn build_launch_plan(req: &LaunchRequest) -> Result<LaunchPlan, LaunchError>
                 );
             }
         }
+    }
+    if !isolated_history_applied {
+        // Never leak a parent terminal's TCOSMOS_HISTFILE when isolated history is disabled or in recovery mode.
+        if let Ok(updated) = final_snapshot.with_overlays(
+            &[EnvOverlayOp::Remove {
+                name: "TCOSMOS_HISTFILE".to_string(),
+            }],
+            EnvSource::ProfileOverride,
+        ) {
+            final_snapshot = updated;
+        }
+    }
+    if integration_allowed {
         if let Some(ref integration_dir) = req.shell_integration_dir {
             apply_shell_integration(
                 req.profile.shell,
@@ -171,6 +185,8 @@ pub fn build_launch_plan(req: &LaunchRequest) -> Result<LaunchPlan, LaunchError>
                 &mut final_snapshot,
                 &mut warnings,
             );
+        } else if isolated_history_applied {
+            apply_history_only_hook(req.profile.shell, &mut args);
         }
     }
 
@@ -344,7 +360,7 @@ fn apply_isolated_history(
     base_dir: &std::path::Path,
     pane_id: &str,
     snapshot: &mut EnvironmentSnapshot,
-) {
+) -> bool {
     let history_path = pane_history_file_path(base_dir, pane_id, shell);
     if let Some(parent) = history_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -374,8 +390,47 @@ fn apply_isolated_history(
     if !overlays.is_empty() {
         if let Ok(updated) = snapshot.with_overlays(&overlays, EnvSource::ProfileOverride) {
             *snapshot = updated;
+            return true;
         }
     }
+    false
+}
+
+fn has_conflicting_powershell_args(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "-command"
+                | "-c"
+                | "-encodedcommand"
+                | "-e"
+                | "-ec"
+                | "-file"
+                | "-f"
+                | "-noprofile"
+                | "-nop"
+        )
+    })
+}
+
+/// Apply minimal PSReadLine per-pane history configuration when Shell Integration is disabled
+/// so separate terminal history still works for PowerShell without installing OSC hooks.
+fn apply_history_only_hook(shell: ShellKind, args: &mut Vec<String>) {
+    if !matches!(shell, ShellKind::PowerShell51 | ShellKind::PowerShell7) {
+        return;
+    }
+    if has_conflicting_powershell_args(args) {
+        return;
+    }
+    if !args.iter().any(|a| a.eq_ignore_ascii_case("-NoExit")) {
+        args.push("-NoExit".to_string());
+    }
+    args.push("-Command".to_string());
+    args.push(
+        "if ($env:TCOSMOS_HISTFILE -and (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue)) { try { Set-PSReadLineOption -HistorySavePath $env:TCOSMOS_HISTFILE -HistorySaveStyle SaveIncrementally } catch {} }"
+            .to_string(),
+    );
 }
 
 fn apply_shell_integration(
@@ -411,22 +466,7 @@ fn apply_shell_integration(
             }
         }
         ShellKind::PowerShell51 | ShellKind::PowerShell7 => {
-            let has_conflicting = args.iter().any(|a| {
-                let lower = a.to_ascii_lowercase();
-                matches!(
-                    lower.as_str(),
-                    "-command"
-                        | "-c"
-                        | "-encodedcommand"
-                        | "-e"
-                        | "-ec"
-                        | "-file"
-                        | "-f"
-                        | "-noprofile"
-                        | "-nop"
-                )
-            });
-            if !has_conflicting {
+            if !has_conflicting_powershell_args(args) {
                 match ensure_shell_integration_scripts(integration_dir) {
                     Ok(paths) => {
                         let escaped = paths
@@ -486,5 +526,135 @@ fn apply_shell_integration(
 
     if let Ok(updated) = snapshot.with_overlays(&env_overlays, EnvSource::ProfileOverride) {
         *snapshot = updated;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use terminal_core::{
+        ClosePolicy, ProfileAppearance, ProfileEnvironment, ShellIntegrationMode,
+    };
+
+    fn test_profile(shell: ShellKind) -> Profile {
+        let exe = std::env::current_exe().expect("current_exe");
+        Profile {
+            schema_version: 1,
+            id: "test.profile".into(),
+            name: "Test Profile".into(),
+            kind: "local".into(),
+            shell,
+            executable: ProfileExecutable::Explicit {
+                path: exe.to_string_lossy().into_owned(),
+            },
+            args: vec![],
+            cwd: ProfileCwd::Home,
+            environment: ProfileEnvironment::default(),
+            integration: ShellIntegrationMode::Off,
+            appearance: ProfileAppearance::default(),
+            close_policy: ClosePolicy::NeverConfirm,
+            discovered_path: Some(exe.to_string_lossy().into_owned()),
+            version: None,
+            available: true,
+            unavailable_reason: None,
+            is_builtin: false,
+            wsl_distro: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn env_value(plan: &LaunchPlan, key: &str) -> Option<String> {
+        plan.spec
+            .environment_pairs
+            .iter()
+            .find(|p| p.name.to_string_lossy().eq_ignore_ascii_case(key))
+            .map(|p| p.value.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn powershell_isolated_history_works_with_and_without_shell_integration() {
+        let tmp = std::env::temp_dir().join(format!("tcosmos_lp_hist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Without shell integration, PowerShell still receives TCOSMOS_HISTFILE and history-only PSReadLine command.
+        let plan_no_si = build_launch_plan(&LaunchRequest {
+            profile: test_profile(ShellKind::PowerShell51),
+            override_cwd: None,
+            override_env_mode: Some(EnvironmentBaseMode::Minimal),
+            extra_env_overlays: vec![],
+            extra_args: vec![],
+            recovery_mode: None,
+            size: TerminalSize::default(),
+            session_policy: SessionPolicy::default(),
+            shell_integration_dir: None,
+            pane_id: Some("pane-alpha".into()),
+            history_dir: Some(tmp.clone()),
+        })
+        .expect("launch plan without shell integration");
+
+        let hist_env = env_value(&plan_no_si, "TCOSMOS_HISTFILE").expect("TCOSMOS_HISTFILE set");
+        assert!(hist_env.ends_with("pane-alpha.ps_history"), "got {hist_env}");
+        let args: Vec<String> = plan_no_si
+            .spec
+            .arguments
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "-NoExit"));
+        assert!(args.iter().any(|a| a.contains("Set-PSReadLineOption")));
+
+        // When isolated history is disabled, any inherited/extra TCOSMOS_HISTFILE is stripped.
+        let plan_disabled = build_launch_plan(&LaunchRequest {
+            profile: test_profile(ShellKind::PowerShell51),
+            override_cwd: None,
+            override_env_mode: Some(EnvironmentBaseMode::Minimal),
+            extra_env_overlays: vec![EnvOverlayOp::Set {
+                name: "TCOSMOS_HISTFILE".into(),
+                value: r"C:\stale\pane.ps_history".into(),
+            }],
+            extra_args: vec![],
+            recovery_mode: None,
+            size: TerminalSize::default(),
+            session_policy: SessionPolicy::default(),
+            shell_integration_dir: None,
+            pane_id: Some("pane-alpha".into()),
+            history_dir: None,
+        })
+        .expect("launch plan with history disabled");
+
+        assert!(env_value(&plan_disabled, "TCOSMOS_HISTFILE").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn git_bash_sets_msys_histfile_per_pane() {
+        let tmp = std::env::temp_dir().join(format!("tcosmos_lp_bash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let plan = build_launch_plan(&LaunchRequest {
+            profile: test_profile(ShellKind::GitBash),
+            override_cwd: None,
+            override_env_mode: Some(EnvironmentBaseMode::Minimal),
+            extra_env_overlays: vec![],
+            extra_args: vec![],
+            recovery_mode: None,
+            size: TerminalSize::default(),
+            session_policy: SessionPolicy::default(),
+            shell_integration_dir: Some(tmp.clone()),
+            pane_id: Some("pane-beta".into()),
+            history_dir: Some(tmp.clone()),
+        })
+        .expect("git bash launch plan");
+
+        let histfile = env_value(&plan, "HISTFILE").expect("HISTFILE set");
+        let tc_hist = env_value(&plan, "TCOSMOS_HISTFILE").expect("TCOSMOS_HISTFILE set");
+        assert_eq!(histfile, tc_hist);
+        assert!(histfile.ends_with("/history/pane-beta.bash_history"), "got {histfile}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
