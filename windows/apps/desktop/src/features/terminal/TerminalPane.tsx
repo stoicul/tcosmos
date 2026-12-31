@@ -25,7 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { shellShortBadge } from "../../bridge/types";
-import { useAppStore } from "../../stores/appStore";
+import { focusActiveTerminal, useAppStore } from "../../stores/appStore";
 import { LaunchFailurePanel } from "../diagnostics/LaunchFailurePanel";
 import { collectPaneIds } from "../workspaces/layoutTree";
 import { AmbientEffectOverlay } from "./AmbientEffectOverlay";
@@ -74,6 +74,7 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchMissed, setSearchMissed] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [themeMenuPos, setThemeMenuPos] = useState<{ top: number; left: number }>({ top: 80, left: 200 });
   const [pendingMultilinePaste, setPendingMultilinePaste] = useState<string | null>(null);
@@ -144,6 +145,8 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
       });
     }
 
+    if (useAppStore.getState().focusedPaneId === paneId) focusActiveTerminal();
+
     const observer = new ResizeObserver(() => {
       terminalRegistry.fit(paneId);
     });
@@ -210,6 +213,27 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
       window.removeEventListener("mousedown", onMouseDown);
     };
   }, [isFocused, searchOpen, themeMenuOpen, contextMenu, paneId]);
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    terminalRegistry.focus(paneId);
+  };
+
+  const runSearch = (direction: "next" | "previous") => {
+    const found =
+      direction === "next"
+        ? terminalRegistry.searchNext(paneId, searchQuery)
+        : terminalRegistry.searchPrevious(paneId, searchQuery);
+    setSearchMissed(searchQuery !== "" && !found);
+  };
+
+  const closePasteDialog = (accept: boolean) => {
+    if (accept && pendingMultilinePaste !== null) {
+      terminalRegistry.sendPasteText(paneId, pendingMultilinePaste);
+    }
+    setPendingMultilinePaste(null);
+    terminalRegistry.focus(paneId);
+  };
 
   const handleClose = () => {
     const policy = profile?.closePolicy ?? settings.defaultClosePolicy;
@@ -586,34 +610,40 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
           <input
             autoFocus
             placeholder="Find in scrollback..."
+            aria-label="Find in scrollback"
             value={searchQuery}
             onChange={(e) => {
-              setSearchQuery(e.target.value);
-              terminalRegistry.searchNext(paneId, e.target.value);
+              const query = e.target.value;
+              setSearchQuery(query);
+              const found = terminalRegistry.searchNext(paneId, query, true);
+              setSearchMissed(query !== "" && !found);
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                if (e.shiftKey) {
-                  terminalRegistry.searchPrevious(paneId, searchQuery);
-                } else {
-                  terminalRegistry.searchNext(paneId, searchQuery);
-                }
+                runSearch(e.shiftKey ? "previous" : "next");
               }
             }}
           />
           <button
             className="btn-secondary"
-            onClick={() => terminalRegistry.searchPrevious(paneId, searchQuery)}
+            title="Previous match (Shift+Enter)"
+            onClick={() => runSearch("previous")}
           >
             Prev
           </button>
           <button
             className="btn-secondary"
-            onClick={() => terminalRegistry.searchNext(paneId, searchQuery)}
+            title="Next match (Enter)"
+            onClick={() => runSearch("next")}
           >
             Next
           </button>
-          <button className="btn-icon" title="Close search" onClick={() => setSearchOpen(false)}>
+          {searchMissed && (
+            <span className="search-no-results" role="status">
+              No results
+            </span>
+          )}
+          <button className="btn-icon" title="Close search (Esc)" onClick={closeSearch}>
             <X size={13} />
           </button>
         </div>
@@ -1056,48 +1086,59 @@ export const TerminalPane: React.FC<Props> = ({ paneId, profileId, initialTheme 
 
       {pane?.failureReport && <LaunchFailurePanel paneId={paneId} report={pane.failureReport} />}
 
-      {pendingMultilinePaste !== null && (
-        <div className="modal-backdrop" onClick={() => setPendingMultilinePaste(null)}>
-          <div className="modal-box narrow" onClick={(e) => e.stopPropagation()} role="dialog">
-            <div className="modal-header">
-              <h2>Confirm Multi-line Paste</h2>
-              <button
-                className="btn-icon"
-                title="Cancel paste"
-                onClick={() => setPendingMultilinePaste(null)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <p style={{ margin: 0, color: "var(--text-secondary)" }}>
-                Clipboard contains multiple lines ({pendingMultilinePaste.split(/\r?\n/).length} lines).
-                Multi-line text may execute commands immediately depending on the active shell.
-              </p>
-              <div className="code-box" style={{ color: "var(--text-primary)" }}>
-                {pendingMultilinePaste.slice(0, 1200)}
-                {pendingMultilinePaste.length > 1200 ? "\n... (truncated preview)" : ""}
+      {pendingMultilinePaste !== null &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={() => closePasteDialog(false)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") closePasteDialog(false);
+            }}
+          >
+            <div
+              className="modal-box narrow"
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Confirm multi-line paste"
+            >
+              <div className="modal-header">
+                <h2>Confirm Multi-line Paste</h2>
+                <button
+                  className="btn-icon"
+                  title="Cancel paste (Esc)"
+                  onClick={() => closePasteDialog(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="modal-body">
+                <p style={{ margin: 0, color: "var(--text-secondary)" }}>
+                  Clipboard contains multiple lines ({pendingMultilinePaste.split(/\r?\n/).length} lines).
+                  Multi-line text may execute commands immediately depending on the active shell.
+                </p>
+                <div className="code-box" style={{ color: "var(--text-primary)" }}>
+                  {pendingMultilinePaste.slice(0, 1200)}
+                  {pendingMultilinePaste.length > 1200 ? "\n... (truncated preview)" : ""}
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button className="btn-secondary" onClick={() => closePasteDialog(false)}>
+                  Cancel
+                </button>
+                <button
+                  autoFocus
+                  className="btn-primary"
+                  onClick={() => closePasteDialog(true)}
+                >
+                  Paste into Terminal
+                </button>
               </div>
             </div>
-            <div className="modal-footer">
-              <button className="btn-secondary" onClick={() => setPendingMultilinePaste(null)}>
-                Cancel
-              </button>
-              <button
-                className="btn-primary"
-                onClick={() => {
-                  const text = pendingMultilinePaste;
-                  setPendingMultilinePaste(null);
-                  terminalRegistry.sendPasteText(paneId, text);
-                  terminalRegistry.focus(paneId);
-                }}
-              >
-                Paste into Terminal
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 };

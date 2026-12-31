@@ -120,7 +120,7 @@ fn app_capabilities(state: State<'_, AppState>) -> PlatformCapabilities {
     state.session_manager.capabilities()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn profiles_list(state: State<'_, AppState>) -> Result<ProfilesListResponse, String> {
     let doc = state.storage.load_profiles().map_err(|e| e.to_string())?;
     let profiles = state.get_or_discover_profiles(false);
@@ -132,7 +132,7 @@ fn profiles_list(state: State<'_, AppState>) -> Result<ProfilesListResponse, Str
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn profiles_refresh(state: State<'_, AppState>) -> Result<ProfilesListResponse, String> {
     let doc = state.storage.load_profiles().map_err(|e| e.to_string())?;
     let profiles = state.get_or_discover_profiles(true);
@@ -328,7 +328,7 @@ fn sessions_close(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sessions_snapshot_cwds(
     window: Window,
     state: State<'_, AppState>,
@@ -338,7 +338,7 @@ fn sessions_snapshot_cwds(
         .snapshot_window_cwds(window.label())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sessions_snapshot_subprocesses(
     window: Window,
     state: State<'_, AppState>,
@@ -348,7 +348,7 @@ fn sessions_snapshot_subprocesses(
         .snapshot_window_subprocesses(window.label())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sessions_read_subprocess_output(
     window: Window,
     state: State<'_, AppState>,
@@ -379,7 +379,7 @@ fn history_cleanup_pane(state: State<'_, AppState>, pane_id: String) {
     remove_pane_history_files(state.storage.config_dir(), &pane_id);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn diagnostics_inspect_environment(
     state: State<'_, AppState>,
     mode: EnvironmentBaseMode,
@@ -408,7 +408,7 @@ fn diagnostics_inspect_environment(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn diagnostics_compare_environments(
     base_mode: EnvironmentBaseMode,
     target_mode: EnvironmentBaseMode,
@@ -418,7 +418,7 @@ fn diagnostics_compare_environments(
     Ok(compare_environments(&base, &target))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn diagnostics_doctor(
     app_handle: AppHandle,
     state: State<'_, AppState>,

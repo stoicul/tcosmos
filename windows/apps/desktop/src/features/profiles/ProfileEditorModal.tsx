@@ -54,6 +54,7 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
   );
   const [setAsDefault, setSetAsDefault] = useState(existing?.id === defaultProfileId);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const addArg = () => {
     if (!newArg.trim()) return;
@@ -80,6 +81,11 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
   };
 
   const handleSave = async () => {
+    if (!existing?.isBuiltin && !explicitExe.trim()) {
+      setError("Enter the full path of the program to run.");
+      return;
+    }
+    setError(null);
     setSaving(true);
     try {
       const id = existing?.id ?? `custom.${Date.now().toString(36)}`;
@@ -116,6 +122,8 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
       };
       await saveProfile(profile, setAsDefault);
       setModal({ kind: "none" });
+    } catch (err) {
+      setError(`Could not save the profile: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSaving(false);
     }
@@ -123,8 +131,16 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
 
   const handleDelete = async () => {
     if (!existing) return;
-    await deleteProfile(existing.id);
-    setModal({ kind: "none" });
+    const question = existing.isBuiltin
+      ? `Reset "${existing.name}" to its defaults, or hide it if it has no changes?`
+      : `Delete profile "${existing.name}"?`;
+    if (!window.confirm(question)) return;
+    try {
+      await deleteProfile(existing.id);
+      setModal({ kind: "none" });
+    } catch (err) {
+      setError(`Could not delete the profile: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   return (
@@ -349,6 +365,12 @@ export const ProfileEditorModal: React.FC<Props> = ({ initialProfileId }) => {
             </div>
           </div>
         </div>
+
+        {error && (
+          <div className="alert-box warn modal-error" role="alert">
+            {error}
+          </div>
+        )}
 
         <div className="modal-footer">
           {existing && (

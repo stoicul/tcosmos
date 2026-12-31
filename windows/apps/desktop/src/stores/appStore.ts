@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { ipc } from "../bridge/ipc";
 import type {
   AppSettings,
+  CreateSessionOutcome,
   CwdState,
   EnvironmentBaseMode,
   JobCleanupCapability,
@@ -34,6 +35,8 @@ import {
   updatePaneTheme,
   updateSplitRatio,
 } from "../features/workspaces/layoutTree";
+import type { TerminalProgressState } from "../features/terminal/oscProgress";
+import { getThemePreset, terminalRegistry } from "../features/terminal/terminalRegistry";
 
 export function folderNameFromPath(rawPath?: string | null): string | null {
   if (!rawPath) return null;
@@ -44,8 +47,6 @@ export function folderNameFromPath(rawPath?: string | null): string | null {
   const parts = normalized.split(/[\\/]/).filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : trimmed;
 }
-import { getThemePreset, terminalRegistry } from "../features/terminal/terminalRegistry";
-import type { TerminalProgressState } from "../features/terminal/oscProgress";
 
 export type ActiveModal =
   | { kind: "none" }
@@ -87,6 +88,7 @@ export interface PaneRuntime {
 
 interface AppStoreState {
   initialized: boolean;
+  bootstrapError: string | null;
   capabilities: PlatformCapabilities | null;
   profiles: Profile[];
   defaultProfileId: string | null;
@@ -111,6 +113,7 @@ interface AppStoreState {
   saveProfile: (profile: Profile, setAsDefault?: boolean) => Promise<void>;
   deleteProfile: (profileId: string) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  setFontSize: (size: number) => void;
 
   createWorkspace: (name: string, defaultCwd?: string | null) => Promise<void>;
   switchWorkspace: (workspaceId: string) => Promise<void>;
@@ -120,6 +123,7 @@ interface AppStoreState {
   openNewTab: (profileId?: string, cwd?: string | null, theme?: string | null) => Promise<void>;
   duplicateTab: (tabId?: string) => Promise<void>;
   selectTab: (tabId: string) => void;
+  cycleTab: (offset: 1 | -1) => void;
   closeTab: (tabId: string, force?: boolean) => Promise<void>;
   closeOtherTabs: (keepTabId: string) => Promise<void>;
   reorderTabs: (fromIndex: number, toIndex: number) => void;
@@ -170,7 +174,7 @@ interface AppStoreState {
   syncSubprocesses: () => Promise<void>;
 }
 
-const DEFAULT_SETTINGS: AppSettings = {
+export const DEFAULT_SETTINGS: AppSettings = {
   schemaVersion: 1,
   theme: "midnight-slate",
   fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
@@ -203,6 +207,125 @@ function makeWorkspaceId(): string {
   return `ws-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** Stays below the backend's 256 KiB limit for a single input write. */
+const INPUT_CHUNK_BYTES = 64 * 1024;
+
+export const MIN_FONT_SIZE = 10;
+export const MAX_FONT_SIZE = 28;
+
+/**
+ * Identifies the current launch of each pane. A pane gets a new epoch when its session is
+ * (re)started and loses it when it is slept or closed, so events and launches that belong to
+ * an earlier session can be told apart and ignored.
+ */
+const paneEpochs = new Map<string, number>();
+let epochCounter = 0;
+
+/** Pane that last had focus in each tab, so returning to a split tab restores it. */
+const lastFocusedPaneByTab = new Map<string, string>();
+
+/** Pending multi-part writes per session; later input queues behind them to keep its order. */
+const inputQueues = new Map<string, Promise<void>>();
+
+let bootstrapInFlight: Promise<void> | null = null;
+let subprocessSyncInFlight = false;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Closing is best effort: the session may already have ended on its own. */
+async function closeSessionQuietly(sessionId: string, force: boolean): Promise<void> {
+  try {
+    await ipc.sessionsClose(sessionId, force ? "force" : "graceful");
+  } catch (err) {
+    console.warn("Session was not closed cleanly:", err);
+  }
+}
+
+function cleanupPaneHistory(paneId: string): void {
+  ipc.historyCleanupPane(paneId).catch(() => {});
+}
+
+/** Frees the terminals, sessions and history of panes that were removed from the layout. */
+async function releasePanes(
+  paneIds: string[],
+  panes: Record<string, PaneRuntime>,
+  force = false,
+): Promise<void> {
+  for (const pid of paneIds) {
+    paneEpochs.delete(pid);
+    terminalRegistry.dispose(pid);
+  }
+  await Promise.all(
+    paneIds.map(async (pid) => {
+      const sessionId = panes[pid]?.sessionId;
+      if (sessionId) await closeSessionQuietly(sessionId, force);
+      cleanupPaneHistory(pid);
+    }),
+  );
+}
+
+function sendSessionInput(sessionId: string, bytes: Uint8Array): void {
+  const pending = inputQueues.get(sessionId);
+  if (!pending && bytes.length <= INPUT_CHUNK_BYTES) {
+    ipc.sessionsInput(sessionId, bytes).catch(() => {});
+    return;
+  }
+  const next = (pending ?? Promise.resolve())
+    .then(async () => {
+      for (let i = 0; i < bytes.length; i += INPUT_CHUNK_BYTES) {
+        await ipc.sessionsInput(sessionId, bytes.subarray(i, i + INPUT_CHUNK_BYTES));
+      }
+    })
+    .catch(() => {})
+    .then(() => {
+      if (inputQueues.get(sessionId) === next) inputQueues.delete(sessionId);
+    });
+  inputQueues.set(sessionId, next);
+}
+
+function omitKeys<T>(record: Record<string, T>, keys: string[]): Record<string, T> {
+  const next = { ...record };
+  for (const key of keys) delete next[key];
+  return next;
+}
+
+/** Marks panes as visited: awake and without an unread badge. */
+function visitPanes(
+  panes: Record<string, PaneRuntime>,
+  paneIds: string[],
+): Record<string, PaneRuntime> {
+  const next = { ...panes };
+  for (const pid of paneIds) {
+    if (next[pid]) next[pid] = { ...next[pid], isSleeping: false, unreadActivity: false };
+  }
+  return next;
+}
+
+/** The pane that should get focus when a tab is shown. */
+function preferredPaneId(tab: WorkspaceTab, zoomed: Record<string, string>): string | null {
+  const ids = collectPaneIds(tab.layout);
+  const candidates = [zoomed[tab.tabId], lastFocusedPaneByTab.get(tab.tabId)];
+  return candidates.find((id): id is string => Boolean(id) && ids.includes(id!)) ?? ids[0] ?? null;
+}
+
+function isTypingOutsideTerminal(): boolean {
+  if (typeof document === "undefined") return false;
+  const el = document.activeElement;
+  return Boolean(el?.matches("input, textarea, select") && !el.closest(".xterm"));
+}
+
+/** Gives the keyboard to the focused pane unless a dialog or another text field is in use. */
+export function focusActiveTerminal(): void {
+  setTimeout(() => {
+    const { focusedPaneId, modal } = useAppStore.getState();
+    if (!focusedPaneId || modal.kind !== "none") return;
+    terminalRegistry.fit(focusedPaneId);
+    if (!isTypingOutsideTerminal()) terminalRegistry.focus(focusedPaneId);
+  }, 20);
+}
+
 export const useAppStore = create<AppStoreState>((set, get) => {
   terminalRegistry.setProgressHandler((paneId, progress) => {
     get().setPaneProgress(paneId, progress);
@@ -219,27 +342,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     get().addPaneListeningPorts(paneId, ports);
   });
 
-  return {
-  initialized: false,
-  capabilities: null,
-  profiles: [],
-  defaultProfileId: null,
-  settings: DEFAULT_SETTINGS,
-  workspaces: [],
-  activeWorkspaceId: "",
-  focusedPaneId: null,
-  panes: {},
-  tabLastActiveAt: {},
-  zoomedPaneByTabId: {},
-  broadcastPaneIdsByTabId: {},
-  focusMode: false,
-  modal: { kind: "none" },
-  firstRunHintDismissed: false,
-  appVersion: "0.1.1",
-  updateStatus: { kind: "idle" },
-
-  async bootstrap() {
-    if (get().initialized) return;
+  async function loadInitialState(): Promise<void> {
     const [caps, profRes, loadedSettings, loadedWs] = await Promise.all([
       ipc.capabilities(),
       ipc.profilesList(),
@@ -327,6 +430,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     set({
       initialized: true,
+      bootstrapError: null,
       capabilities: caps,
       profiles,
       defaultProfileId,
@@ -337,7 +441,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       tabLastActiveAt: initialTabActivity,
     });
 
-    void ipc.windowSetAppearance(mergedSettings.appOpacity, mergedSettings.backdropEffect);
+    ipc
+      .windowSetAppearance(mergedSettings.appOpacity, mergedSettings.backdropEffect)
+      .catch(() => {});
 
     const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
     if (activeWs && activeWs.tabs.length > 0 && mergedSettings.restoreWorkspaceOnStart) {
@@ -357,8 +463,40 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
       await get().openNewTab(defaultProfileId);
     }
-  },
+  }
 
+  return {
+  initialized: false,
+  bootstrapError: null,
+  capabilities: null,
+  profiles: [],
+  defaultProfileId: null,
+  settings: DEFAULT_SETTINGS,
+  workspaces: [],
+  activeWorkspaceId: "",
+  focusedPaneId: null,
+  panes: {},
+  tabLastActiveAt: {},
+  zoomedPaneByTabId: {},
+  broadcastPaneIdsByTabId: {},
+  focusMode: false,
+  modal: { kind: "none" },
+  firstRunHintDismissed: false,
+  appVersion: "0.1.1",
+  updateStatus: { kind: "idle" },
+
+  bootstrap() {
+    if (get().initialized) return Promise.resolve();
+    bootstrapInFlight ??= loadInitialState()
+      .catch((err) => {
+        console.error("Failed to load saved state:", err);
+        set({ bootstrapError: errorMessage(err) });
+      })
+      .finally(() => {
+        bootstrapInFlight = null;
+      });
+    return bootstrapInFlight;
+  },
   async refreshProfiles() {
     const res = await ipc.profilesRefresh();
     set({
@@ -392,9 +530,20 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       patch.appOpacity !== undefined ||
       patch.backdropEffect !== undefined
     ) {
-      void ipc.windowSetAppearance(next.appOpacity, next.backdropEffect);
+      ipc.windowSetAppearance(next.appOpacity, next.backdropEffect).catch(() => {});
     }
-    await ipc.settingsSave(next);
+    // Never replace a settings file that could not be loaded.
+    if (!get().initialized) return;
+    try {
+      await ipc.settingsSave(next);
+    } catch (err) {
+      console.error("Failed to save settings:", err);
+    }
+  },
+
+  setFontSize(size) {
+    const fontSize = Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, size));
+    if (fontSize !== get().settings.fontSize) void get().updateSettings({ fontSize });
   },
 
   async createWorkspace(name, defaultCwd) {
@@ -442,46 +591,34 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       await get().openNewTab(target.defaultProfileId ?? undefined, target.defaultCwd);
     } else {
       const tab = target.tabs.find((t) => t.tabId === target.activeTabId) ?? target.tabs[0];
-      const paneIds = collectPaneIds(tab.layout);
-      const now = Date.now();
-      set((s) => {
-        const nextPanes = { ...s.panes };
-        for (const pid of paneIds) {
-          if (nextPanes[pid]) {
-            nextPanes[pid] = { ...nextPanes[pid], isSleeping: false, unreadActivity: false };
-          }
-        }
-        return {
-          focusedPaneId: paneIds[0] ?? null,
-          panes: nextPanes,
-          tabLastActiveAt: { ...s.tabLastActiveAt, [tab.tabId]: now },
-        };
-      });
+      get().selectTab(tab.tabId);
     }
     await get().persistWorkspaces();
   },
 
   async deleteWorkspace(workspaceId) {
     const state = get();
-    if (state.workspaces.length <= 1) return;
     const ws = state.workspaces.find((w) => w.id === workspaceId);
-    if (ws) {
-      for (const tab of ws.tabs) {
-        for (const pid of collectPaneIds(tab.layout)) {
-          const rt = state.panes[pid];
-          if (rt?.sessionId) {
-            await ipc.sessionsClose(rt.sessionId, "graceful");
-          }
-          terminalRegistry.dispose(pid);
-          void ipc.historyCleanupPane(pid);
-        }
-      }
+    if (!ws || state.workspaces.length <= 1) return;
+
+    const tabIds = ws.tabs.map((t) => t.tabId);
+    const paneIds = ws.tabs.flatMap((t) => collectPaneIds(t.layout));
+    set((s) => ({
+      workspaces: s.workspaces.filter((w) => w.id !== workspaceId),
+      panes: omitKeys(s.panes, paneIds),
+      zoomedPaneByTabId: omitKeys(s.zoomedPaneByTabId, tabIds),
+      broadcastPaneIdsByTabId: omitKeys(s.broadcastPaneIdsByTabId, tabIds),
+      tabLastActiveAt: omitKeys(s.tabLastActiveAt, tabIds),
+    }));
+    tabIds.forEach((id) => lastFocusedPaneByTab.delete(id));
+
+    if (state.activeWorkspaceId === workspaceId) {
+      set({ focusedPaneId: null });
+      await get().switchWorkspace(get().workspaces[0].id);
+    } else {
+      void get().persistWorkspaces();
     }
-    const remaining = state.workspaces.filter((w) => w.id !== workspaceId);
-    const nextActive =
-      state.activeWorkspaceId === workspaceId ? remaining[0].id : state.activeWorkspaceId;
-    set({ workspaces: remaining, activeWorkspaceId: nextActive });
-    await get().persistWorkspaces();
+    await releasePanes(paneIds, state.panes);
   },
 
   async openNewTab(profileIdArg, cwdArg, themeArg) {
@@ -647,37 +784,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (!ws || !tab) return;
 
     const paneIds = collectPaneIds(tab.layout);
-    const nextFocus = paneIds[0] ?? null;
-    const now = Date.now();
-
-    set((s) => {
-      const updatedPanes = { ...s.panes };
-      for (const pid of paneIds) {
-        if (updatedPanes[pid]) {
-          updatedPanes[pid] = {
-            ...updatedPanes[pid],
-            unreadActivity: false,
-            isSleeping: false,
-          };
-        }
-      }
-      return {
-        workspaces: s.workspaces.map((w) =>
-          w.id === ws.id ? { ...w, activeTabId: tabId } : w,
-        ),
-        focusedPaneId: nextFocus,
-        panes: updatedPanes,
-        tabLastActiveAt: { ...s.tabLastActiveAt, [tabId]: now },
-      };
-    });
-
-    if (nextFocus) {
-      setTimeout(() => {
-        terminalRegistry.fit(nextFocus);
-        terminalRegistry.focus(nextFocus);
-      }, 20);
-    }
+    set((s) => ({
+      workspaces: s.workspaces.map((w) =>
+        w.id === ws.id ? { ...w, activeTabId: tabId } : w,
+      ),
+      focusedPaneId: preferredPaneId(tab, s.zoomedPaneByTabId),
+      panes: visitPanes(s.panes, paneIds),
+      tabLastActiveAt: { ...s.tabLastActiveAt, [tabId]: Date.now() },
+    }));
+    focusActiveTerminal();
     void get().persistWorkspaces();
+  },
+
+  cycleTab(offset) {
+    const ws = get().workspaces.find((w) => w.id === get().activeWorkspaceId);
+    if (!ws || ws.tabs.length < 2) return;
+    const idx = ws.tabs.findIndex((t) => t.tabId === ws.activeTabId);
+    get().selectTab(ws.tabs[(idx + offset + ws.tabs.length) % ws.tabs.length].tabId);
   },
 
   async closeTab(tabId, force = false) {
@@ -687,66 +810,50 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (!ws || !tab) return;
 
     const paneIds = collectPaneIds(tab.layout);
-    for (const pid of paneIds) {
-      const rt = state.panes[pid];
-      if (rt?.sessionId) {
-        await ipc.sessionsClose(rt.sessionId, force ? "force" : "graceful");
-      }
-      terminalRegistry.dispose(pid);
-      void ipc.historyCleanupPane(pid);
-    }
-
     const idx = ws.tabs.findIndex((t) => t.tabId === tabId);
     const remainingTabs = ws.tabs.filter((t) => t.tabId !== tabId);
-    const nextActiveTab =
-      ws.activeTabId === tabId
-        ? remainingTabs[Math.max(0, idx - 1)]?.tabId ?? remainingTabs[0]?.tabId ?? null
-        : ws.activeTabId;
-    const nextTabObj = remainingTabs.find((t) => t.tabId === nextActiveTab);
-    const nextFocusedPane = nextTabObj ? collectPaneIds(nextTabObj.layout)[0] ?? null : null;
+    const wasActive = ws.activeTabId === tabId;
+    const nextTab = wasActive ? remainingTabs[Math.max(0, idx - 1)] ?? null : null;
 
+    // Update the layout first so the tab disappears at once, then end its sessions.
     set((s) => {
-      const nextPanes = { ...s.panes };
-      for (const pid of paneIds) {
-        delete nextPanes[pid];
-      }
-      const nextZoomed = { ...s.zoomedPaneByTabId };
-      delete nextZoomed[tabId];
-      const nextBroadcast = { ...s.broadcastPaneIdsByTabId };
-      delete nextBroadcast[tabId];
-      const nextActivity = { ...s.tabLastActiveAt };
-      delete nextActivity[tabId];
+      const panes = omitKeys(s.panes, paneIds);
+      const activity = omitKeys(s.tabLastActiveAt, [tabId]);
       return {
         workspaces: s.workspaces.map((w) =>
           w.id === ws.id
             ? {
                 ...w,
                 tabs: remainingTabs,
-                activeTabId: nextActiveTab,
+                activeTabId: wasActive ? nextTab?.tabId ?? null : w.activeTabId,
                 updatedAt: new Date().toISOString(),
               }
             : w,
         ),
-        focusedPaneId: nextFocusedPane,
-        panes: nextPanes,
-        zoomedPaneByTabId: nextZoomed,
-        broadcastPaneIdsByTabId: nextBroadcast,
-        tabLastActiveAt: nextActivity,
+        focusedPaneId: wasActive
+          ? nextTab && preferredPaneId(nextTab, s.zoomedPaneByTabId)
+          : s.focusedPaneId,
+        panes: nextTab ? visitPanes(panes, collectPaneIds(nextTab.layout)) : panes,
+        zoomedPaneByTabId: omitKeys(s.zoomedPaneByTabId, [tabId]),
+        broadcastPaneIdsByTabId: omitKeys(s.broadcastPaneIdsByTabId, [tabId]),
+        tabLastActiveAt: nextTab ? { ...activity, [nextTab.tabId]: Date.now() } : activity,
       };
     });
-
+    lastFocusedPaneByTab.delete(tabId);
+    focusActiveTerminal();
     void get().persistWorkspaces();
+
+    await releasePanes(paneIds, state.panes, force);
   },
 
   async closeOtherTabs(keepTabId) {
     const state = get();
     const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
     if (!ws) return;
-    const toClose = ws.tabs.filter((t) => t.tabId !== keepTabId && !t.pinned);
-    for (const tab of toClose) {
-      await get().closeTab(tab.tabId);
-    }
+    // Select the kept tab first so closing the others never wakes a neighbour.
     get().selectTab(keepTabId);
+    const toClose = ws.tabs.filter((t) => t.tabId !== keepTabId && !t.pinned);
+    await Promise.all(toClose.map((tab) => get().closeTab(tab.tabId)));
   },
 
   reorderTabs(fromIndex, toIndex) {
@@ -790,18 +897,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     let updatedLayout = tab.layout;
 
     for (const pid of paneIds) {
-      const rt = get().panes[pid];
-      if (rt?.cwd?.directory.kind === "windowsPath" && rt.cwd.directory.path) {
-        updatedLayout = updatePaneCwd(updatedLayout, pid, rt.cwd.directory.path);
+      const cwd = state.panes[pid]?.cwd;
+      if (cwd?.directory.kind === "windowsPath" && cwd.directory.path) {
+        updatedLayout = updatePaneCwd(updatedLayout, pid, cwd.directory.path);
       }
-      if (rt?.sessionId) {
-        try {
-          await ipc.sessionsClose(rt.sessionId, "graceful");
-        } catch {
-          // Best-effort close when hibernating
-        }
-      }
-      terminalRegistry.bindSession(pid, null);
+      paneEpochs.delete(pid);
       terminalRegistry.dispose(pid);
     }
 
@@ -843,6 +943,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     });
 
     void get().persistWorkspaces();
+    await Promise.all(
+      paneIds.map(async (pid) => {
+        const sessionId = state.panes[pid]?.sessionId;
+        if (sessionId) await closeSessionQuietly(sessionId, false);
+      }),
+    );
   },
 
   wakeTab(tabId, workspaceIdArg) {
@@ -854,22 +960,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     const paneIds = collectPaneIds(tab.layout);
     const now = Date.now();
-    set((s) => {
-      const nextPanes = { ...s.panes };
-      for (const pid of paneIds) {
-        if (nextPanes[pid]) {
-          nextPanes[pid] = {
-            ...nextPanes[pid],
-            isSleeping: false,
-            unreadActivity: false,
-          };
-        }
-      }
-      return {
-        panes: nextPanes,
-        tabLastActiveAt: { ...s.tabLastActiveAt, [tabId]: now },
-      };
-    });
+    set((s) => ({
+      panes: visitPanes(s.panes, paneIds),
+      tabLastActiveAt: { ...s.tabLastActiveAt, [tabId]: now },
+    }));
   },
 
   wakeTabForPane(paneId) {
@@ -885,12 +979,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   },
 
   async sleepInactiveTabs() {
-    const state = get();
-    for (const ws of state.workspaces) {
+    for (const ws of get().workspaces) {
       for (const tab of ws.tabs) {
-        if (ws.id === state.activeWorkspaceId && tab.tabId === ws.activeTabId) {
-          continue;
-        }
+        // Re-read the state: the user may have switched tabs while an earlier one was closing.
+        if (isActiveTab(get(), ws.id, tab.tabId)) continue;
         if (isTabIdleAndSafeToSleep(tab, get().panes)) {
           await get().sleepTab(tab.tabId, ws.id);
         }
@@ -906,10 +998,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     for (const ws of state.workspaces) {
       for (const tab of ws.tabs) {
-        if (ws.id === state.activeWorkspaceId && tab.tabId === ws.activeTabId) {
-          continue;
-        }
         const latestState = get();
+        if (isActiveTab(latestState, ws.id, tab.tabId)) continue;
         if (!isTabIdleAndSafeToSleep(tab, latestState.panes)) {
           continue;
         }
@@ -1057,13 +1147,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const ownerTab = ws.tabs.find((t) => collectPaneIds(t.layout).includes(paneId));
     if (!ownerTab) return;
 
-    const rt = state.panes[paneId];
-    if (rt?.sessionId) {
-      await ipc.sessionsClose(rt.sessionId, force ? "force" : "graceful");
-    }
-    terminalRegistry.dispose(paneId);
-    void ipc.historyCleanupPane(paneId);
-
     const nextTree = closePane(ownerTab.layout, paneId);
     if (!nextTree) {
       await get().closeTab(ownerTab.tabId, force);
@@ -1106,8 +1189,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         broadcastPaneIdsByTabId: nextBroadcast,
       };
     });
-
+    focusActiveTerminal();
     void get().persistWorkspaces();
+
+    await releasePanes([paneId], state.panes, force);
   },
 
   resizeSplit(splitId, ratio) {
@@ -1189,10 +1274,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         focusedPaneId: targetId,
       };
     });
-    setTimeout(() => {
-      terminalRegistry.fit(targetId);
-      terminalRegistry.focus(targetId);
-    }, 20);
+    focusActiveTerminal();
   },
 
   clearPaneZoom(tabIdArg) {
@@ -1315,9 +1397,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
     for (const targetId of targets) {
       const sid = state.panes[targetId]?.sessionId;
-      if (sid) {
-        void ipc.sessionsInput(sid, bytes);
-      }
+      if (sid) sendSessionInput(sid, bytes);
     }
   },
 
@@ -1372,8 +1452,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
   async startPaneSession(paneId, opts = {}) {
     const state = get();
-    const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
-    const leaf = ws?.tabs
+    const leaf = state.workspaces
+      .flatMap((w) => w.tabs)
       .map((t) => findPaneLeaf(t.layout, paneId))
       .find((l) => l !== null);
 
@@ -1381,14 +1461,22 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (!profileId) return;
     const profile = state.profiles.find((p) => p.id === profileId);
 
+    const epoch = ++epochCounter;
+    paneEpochs.set(paneId, epoch);
+    const isCurrent = () => paneEpochs.get(paneId) === epoch;
+
     // Close any prior session bound to this pane before starting a fresh one.
     const prevSessionId = state.panes[paneId]?.sessionId;
     if (prevSessionId) {
-      await ipc.sessionsClose(prevSessionId, "graceful");
+      await closeSessionQuietly(prevSessionId, false);
+      if (!isCurrent()) return;
       terminalRegistry.bindSession(paneId, null);
     }
 
     const preservedTheme = leaf?.theme ?? state.panes[paneId]?.theme ?? null;
+    const preservedTextColor = leaf?.textColor ?? state.panes[paneId]?.textColor ?? null;
+    const cols = opts.cols ?? 120;
+    const rows = opts.rows ?? 30;
 
     set((s) => ({
       panes: {
@@ -1411,52 +1499,87 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           unreadActivity: false,
           dynamicTitle: null,
           theme: preservedTheme,
+          textColor: preservedTextColor,
         },
       },
     }));
 
-    const outcome = await ipc.sessionsCreate(
-      {
-        profileId,
-        cwd: opts.cwd ?? leaf?.cwd ?? null,
-        envMode: opts.envMode ?? null,
-        recoveryMode: opts.recoveryMode ?? null,
+    let outcome: CreateSessionOutcome;
+    try {
+      outcome = await ipc.sessionsCreate(
+        {
+          profileId,
+          cwd: opts.cwd ?? leaf?.cwd ?? null,
+          envMode: opts.envMode ?? null,
+          recoveryMode: opts.recoveryMode ?? null,
+          paneId,
+          cols,
+          rows,
+        },
+        (ev: SessionEvent) => {
+          if (isCurrent()) {
+            handleSessionEvent(paneId, ev, get, set);
+          } else if (ev.event === "output") {
+            // Keep acknowledging a replaced session so it can drain and exit.
+            ipc.sessionsAck(ev.sessionId, ev.endOffset).catch(() => {});
+          }
+        },
+      );
+    } catch (err) {
+      if (!isCurrent()) return;
+      terminalRegistry.writeLocalNotice(
         paneId,
-        cols: opts.cols ?? 120,
-        rows: opts.rows ?? 30,
-      },
-      (ev: SessionEvent) => {
-        handleSessionEvent(paneId, ev, get, set);
-      },
-    );
+        `\r\n\x1b[31m[Could not start the shell: ${errorMessage(err)}]\x1b[0m\r\n`,
+      );
+      set((s) =>
+        s.panes[paneId]
+          ? { panes: { ...s.panes, [paneId]: { ...s.panes[paneId], state: "failed" } } }
+          : {},
+      );
+      return;
+    }
+
+    if (!isCurrent()) {
+      // The pane was closed, slept or restarted while this launch was in progress.
+      if (outcome.status === "started") {
+        await closeSessionQuietly(outcome.session.sessionId, true);
+      }
+      if (!get().panes[paneId]) cleanupPaneHistory(paneId);
+      return;
+    }
 
     if (outcome.status === "started") {
       const sInfo = outcome.session;
-      terminalRegistry.bindSession(paneId, sInfo.sessionId);
-      set((s) => ({
-        panes: {
-          ...s.panes,
-          [paneId]: {
-            ...(s.panes[paneId] ?? {}),
-            paneId,
-            sessionId: sInfo.sessionId,
-            profileId: sInfo.profileId,
-            profileName: sInfo.profileName,
-            shell: sInfo.shell,
-            executable: sInfo.executable,
-            pid: sInfo.pid,
-            state: sInfo.state,
-            envMode: sInfo.envMode,
-            cwd: sInfo.cwd,
-            jobCleanup: sInfo.jobCleanup,
-            exitCode: null,
-            warnings: sInfo.warnings,
-            failureReport: null,
-            unreadActivity: false,
-            dynamicTitle: null,
+      terminalRegistry.bindSession(paneId, sInfo.sessionId, { cols, rows });
+      set((s) => {
+        // Events can arrive before the launch call returns; keep what they reported.
+        const early = s.panes[paneId];
+        const exitedEarly = early?.state === "exited";
+        return {
+          panes: {
+            ...s.panes,
+            [paneId]: {
+              ...early,
+              paneId,
+              sessionId: sInfo.sessionId,
+              profileId: sInfo.profileId,
+              profileName: sInfo.profileName,
+              shell: sInfo.shell,
+              executable: sInfo.executable,
+              pid: sInfo.pid,
+              state: exitedEarly ? "exited" : sInfo.state,
+              envMode: sInfo.envMode,
+              cwd: early?.cwd ?? sInfo.cwd,
+              jobCleanup: sInfo.jobCleanup,
+              exitCode: exitedEarly ? early.exitCode : null,
+              warnings: sInfo.warnings,
+              failureReport: null,
+              unreadActivity: false,
+              dynamicTitle: early?.dynamicTitle ?? null,
+            },
           },
-        },
-      }));
+        };
+      });
       // Sync exact measured xterm dimensions once session is bound.
       setTimeout(() => terminalRegistry.fit(paneId), 20);
     } else {
@@ -1528,6 +1651,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
   async persistWorkspaces() {
     const s = get();
+    // Until the saved state is loaded there is nothing to save, only a file to overwrite.
+    if (!s.initialized) return;
     const doc: WorkspacesDocument = {
       schemaVersion: 1,
       activeWorkspaceId: s.activeWorkspaceId,
@@ -1600,7 +1725,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const hasRunning = Object.values(s.panes).some(
       (p) => Boolean(p.sessionId) && p.state === "running",
     );
-    if (!hasRunning) return;
+    if (!hasRunning || subprocessSyncInFlight) return;
+    subprocessSyncInFlight = true;
     try {
       const snapshot = await ipc.sessionsSnapshotSubprocesses();
       const latest = get();
@@ -1642,6 +1768,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
     } catch {
       // Best-effort polling; ignore transient IPC errors
+    } finally {
+      subprocessSyncInFlight = false;
     }
   },
 
@@ -1725,6 +1853,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   },
 };
 });
+
+useAppStore.subscribe((s, prev) => {
+  if (!s.focusedPaneId || s.focusedPaneId === prev.focusedPaneId) return;
+  const tabId = findTabIdForPane(s.workspaces, s.focusedPaneId);
+  if (tabId) lastFocusedPaneByTab.set(tabId, s.focusedPaneId);
+});
+
+function isActiveTab(state: AppStoreState, workspaceId: string, tabId: string): boolean {
+  return (
+    state.activeWorkspaceId === workspaceId &&
+    state.workspaces.find((w) => w.id === workspaceId)?.activeTabId === tabId
+  );
+}
 
 function isTabIdleAndSafeToSleep(
   tab: WorkspaceTab,

@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import { TERMINAL_THEME_LIST, terminalRegistry } from "../features/terminal/terminalRegistry";
-import { useAppStore } from "../stores/appStore";
+import { requestCloseTab } from "../features/workspaces/closeTabs";
+import { DEFAULT_SETTINGS, useAppStore } from "../stores/appStore";
 
 interface CommandItem {
   id: string;
@@ -18,6 +19,8 @@ export const CommandPalette: React.FC = () => {
   const focusedPaneId = useAppStore((s) => s.focusedPaneId);
   const openNewTab = useAppStore((s) => s.openNewTab);
   const duplicateTab = useAppStore((s) => s.duplicateTab);
+  const cycleTab = useAppStore((s) => s.cycleTab);
+  const setFontSize = useAppStore((s) => s.setFontSize);
   const sleepTab = useAppStore((s) => s.sleepTab);
   const wakeTab = useAppStore((s) => s.wakeTab);
   const sleepInactiveTabs = useAppStore((s) => s.sleepInactiveTabs);
@@ -37,9 +40,38 @@ export const CommandPalette: React.FC = () => {
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    listRef.current?.querySelector(".palette-item.selected")?.scrollIntoView({ block: "nearest" });
+  }, [selectedIdx]);
 
   const items = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [
+      {
+        id: "new-tab",
+        label: "New Tab (Ctrl+Shift+T)",
+        category: "Tab",
+        run: () => void openNewTab(),
+      },
+      {
+        id: "close-tab",
+        label: "Close Active Tab (Ctrl+Shift+W)",
+        category: "Tab",
+        run: () => requestCloseTab(),
+      },
+      {
+        id: "next-tab",
+        label: "Next Tab (Ctrl+Tab)",
+        category: "Tab",
+        run: () => cycleTab(1),
+      },
+      {
+        id: "previous-tab",
+        label: "Previous Tab (Ctrl+Shift+Tab)",
+        category: "Tab",
+        run: () => cycleTab(-1),
+      },
       {
         id: "duplicate-tab",
         label: "Duplicate Active Tab (Ctrl+Shift+D)",
@@ -93,6 +125,24 @@ export const CommandPalette: React.FC = () => {
         label: "Collapse / Expand Left Panel (Ctrl+B)",
         category: "View",
         run: () => toggleSidebar(),
+      },
+      {
+        id: "font-larger",
+        label: "Increase Font Size (Ctrl+=)",
+        category: "View",
+        run: () => setFontSize(settings.fontSize + 1),
+      },
+      {
+        id: "font-smaller",
+        label: "Decrease Font Size (Ctrl+-)",
+        category: "View",
+        run: () => setFontSize(settings.fontSize - 1),
+      },
+      {
+        id: "font-reset",
+        label: "Reset Font Size (Ctrl+0)",
+        category: "View",
+        run: () => setFontSize(DEFAULT_SETTINGS.fontSize),
       },
       {
         id: "toggle-focus",
@@ -234,7 +284,18 @@ export const CommandPalette: React.FC = () => {
     }
 
     return list;
-  }, [profiles, workspaces, focusedPaneId, settings.ambientEffect, updateStatus, checkForUpdates, installAvailableUpdate]);
+  }, [
+    profiles,
+    workspaces,
+    activeWorkspaceId,
+    panes,
+    focusedPaneId,
+    settings.ambientEffect,
+    settings.fontSize,
+    updateStatus,
+    checkForUpdates,
+    installAvailableUpdate,
+  ]);
 
   const filtered = items.filter(
     (it) =>
@@ -269,7 +330,7 @@ export const CommandPalette: React.FC = () => {
             onKeyDown={(e) => {
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setSelectedIdx((i) => Math.min(filtered.length - 1, i + 1));
+                setSelectedIdx((i) => Math.max(0, Math.min(filtered.length - 1, i + 1)));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setSelectedIdx((i) => Math.max(0, i - 1));
@@ -293,7 +354,7 @@ export const CommandPalette: React.FC = () => {
           </button>
         </div>
 
-        <div className="modal-body" style={{ padding: 8, maxHeight: 380, gap: 2 }}>
+        <div ref={listRef} className="modal-body" style={{ padding: 8, maxHeight: 380, gap: 2 }}>
           {filtered.length === 0 ? (
             <div style={{ padding: 14, color: "var(--text-muted)", textAlign: "center" }}>
               No matching commands
@@ -303,7 +364,7 @@ export const CommandPalette: React.FC = () => {
               <button
                 key={item.id}
                 className={`palette-item ${idx === selectedIdx ? "selected" : ""}`}
-                onMouseEnter={() => setSelectedIdx(idx)}
+                onMouseMove={() => setSelectedIdx(idx)}
                 onClick={() => execute(item)}
               >
                 <span>{item.label}</span>

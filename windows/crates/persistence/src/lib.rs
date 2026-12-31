@@ -133,7 +133,8 @@ impl StorageManager {
                 Ok(doc)
             }
             Err(err) => {
-                // Corrupt JSON recovery: preserve the corrupt file as a timestamped backup and return defaults.
+                // Corrupt JSON recovery: keep the corrupt file under a timestamped name, then
+                // fall back to the previous good copy, or to defaults if there is none.
                 let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
                 let backup = self
                     .config_dir
@@ -153,9 +154,20 @@ impl StorageManager {
                     format!("Recovered from corrupt {file_name}: {err}"),
                     fields,
                 );
-                Ok(T::default())
+                Ok(self.load_backup(file_name, version_fn).unwrap_or_default())
             }
         }
+    }
+
+    /// Reads the previous good copy kept by `save_atomic`, if it is usable.
+    fn load_backup<T, F>(&self, file_name: &str, version_fn: F) -> Option<T>
+    where
+        T: DeserializeOwned,
+        F: Fn(&T) -> u32,
+    {
+        let raw = fs::read_to_string(self.config_dir.join(format!("{file_name}.bak"))).ok()?;
+        let doc = serde_json::from_str::<T>(raw.trim_start_matches('\u{feff}')).ok()?;
+        (version_fn(&doc) <= SUPPORTED_SCHEMA_VERSION).then_some(doc)
     }
 
     /// Atomic file replacement: write temp -> flush -> sync -> backup existing -> replace (Section 13).
@@ -175,6 +187,11 @@ impl StorageManager {
             path: target.display().to_string(),
             source,
         })?;
+
+        // Workspaces are saved on a timer, so skip the disk write when nothing changed.
+        if fs::read(&target).is_ok_and(|current| current == json.as_bytes()) {
+            return Ok(());
+        }
 
         {
             let mut file = File::create(&tmp_path).map_err(|source| PersistenceError::Io {
@@ -283,6 +300,43 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
             .collect();
         assert_eq!(backups.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_file_falls_back_to_previous_good_copy() {
+        let dir = std::env::temp_dir().join(format!("tcosmos_bak_test_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::with_dir(dir.clone(), DiagnosticRecorder::default());
+
+        let mut settings = AppSettings::default();
+        settings.font_size = 16;
+        storage.save_settings(&settings).unwrap();
+        settings.font_size = 18;
+        storage.save_settings(&settings).unwrap();
+        fs::write(dir.join("settings.json"), "").unwrap();
+
+        assert_eq!(storage.load_settings().unwrap().font_size, 16);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_unchanged_content_does_not_rewrite_or_rotate_the_backup() {
+        let dir = std::env::temp_dir().join(format!("tcosmos_same_test_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::with_dir(dir.clone(), DiagnosticRecorder::default());
+
+        let mut settings = AppSettings::default();
+        settings.font_size = 16;
+        storage.save_settings(&settings).unwrap();
+        settings.font_size = 18;
+        storage.save_settings(&settings).unwrap();
+        storage.save_settings(&settings).unwrap();
+
+        // A second write of the same content would have replaced the older copy.
+        let backup = fs::read_to_string(dir.join("settings.json.bak")).unwrap();
+        let backup: AppSettings = serde_json::from_str(&backup).unwrap();
+        assert_eq!(backup.font_size, 16);
 
         let _ = fs::remove_dir_all(&dir);
     }

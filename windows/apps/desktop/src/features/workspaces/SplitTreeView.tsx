@@ -60,6 +60,11 @@ export const SplitTreeView: React.FC<Props> = ({ node }) => {
       <div
         className={`split-sash ${node.direction} ${dragging ? "dragging" : ""}`}
         onMouseDown={handleMouseDown}
+        onDoubleClick={() => {
+          resizeSplit(node.splitId, 0.5);
+          void persistWorkspaces();
+        }}
+        title="Drag to resize, double-click to reset"
         role="separator"
         aria-orientation={node.direction === "horizontal" ? "vertical" : "horizontal"}
       />

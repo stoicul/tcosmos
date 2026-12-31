@@ -1,7 +1,8 @@
 import React from "react";
 import { ArrowDownCircle, Settings, X } from "lucide-react";
 import type { AmbientEffect, AppSettings, BackdropEffect, ClosePolicy } from "../../bridge/types";
-import { useAppStore } from "../../stores/appStore";
+import { NumberField } from "../../components/NumberField";
+import { MAX_FONT_SIZE, MIN_FONT_SIZE, useAppStore } from "../../stores/appStore";
 import { TERMINAL_THEME_LIST } from "../terminal/terminalRegistry";
 
 export const SettingsModal: React.FC = () => {
@@ -241,35 +242,24 @@ export const SettingsModal: React.FC = () => {
 
           <div className="form-row">
             <div className="form-field">
-              <label>Font Size (px)</label>
-              <input
-                type="number"
-                min={10}
-                max={28}
+              <label htmlFor="settings-font-size">Font Size (px)</label>
+              <NumberField
+                id="settings-font-size"
+                min={MIN_FONT_SIZE}
+                max={MAX_FONT_SIZE}
                 value={settings.fontSize}
-                onChange={(e) =>
-                  void updateSettings({
-                    fontSize: Math.max(10, Math.min(28, Number(e.target.value) || 11)),
-                  })
-                }
+                onCommit={(fontSize) => void updateSettings({ fontSize })}
               />
             </div>
             <div className="form-field">
-              <label>Bounded Scrollback Lines</label>
-              <input
-                type="number"
+              <label htmlFor="settings-scrollback">Bounded Scrollback Lines</label>
+              <NumberField
+                id="settings-scrollback"
                 min={500}
                 max={100000}
                 step={500}
                 value={settings.scrollbackLines}
-                onChange={(e) =>
-                  void updateSettings({
-                    scrollbackLines: Math.max(
-                      500,
-                      Math.min(100000, Number(e.target.value) || 10000),
-                    ),
-                  })
-                }
+                onCommit={(scrollbackLines) => void updateSettings({ scrollbackLines })}
               />
             </div>
           </div>

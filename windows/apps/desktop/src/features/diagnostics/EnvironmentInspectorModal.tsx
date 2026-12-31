@@ -30,6 +30,7 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
   const [filter, setFilter] = useState("");
   const [report, setReport] = useState<EnvironmentDiagnosticReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const [compareBase, setCompareBase] = useState<EnvironmentBaseMode>("inherit");
   const [compareTarget, setCompareTarget] = useState<EnvironmentBaseMode>("fresh");
@@ -37,6 +38,7 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
 
   const loadInspection = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await ipc.inspectEnvironment({
         mode,
@@ -45,6 +47,8 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
         revealNonSensitive,
       });
       setReport(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -52,9 +56,12 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
 
   const loadDiff = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await ipc.compareEnvironments(compareBase, compareTarget);
       setDiff(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -86,6 +93,11 @@ export const EnvironmentInspectorModal: React.FC<Props> = ({
         </div>
 
         <div className="modal-body">
+          {error && (
+            <div className="alert-box warn" role="alert">
+              Could not inspect the environment: {error}
+            </div>
+          )}
           <div className="subtabs">
             <button
               className={`subtab ${tab === "vars" ? "active" : ""}`}

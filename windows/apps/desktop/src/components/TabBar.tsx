@@ -26,7 +26,8 @@ import { OscProgressBar } from "../features/terminal/OscProgressBar";
 import { formatProgressBadge, mostProminentProgress } from "../features/terminal/oscProgress";
 import { getThemePreset, TERMINAL_THEME_LIST } from "../features/terminal/terminalRegistry";
 import { collectPaneIds, findPaneLeaf } from "../features/workspaces/layoutTree";
-import { folderNameFromPath, useAppStore } from "../stores/appStore";
+import { requestCloseOtherTabs, requestCloseTab } from "../features/workspaces/closeTabs";
+import { focusActiveTerminal, folderNameFromPath, useAppStore } from "../stores/appStore";
 import { AppLogo } from "./AppLogo";
 
 interface ContextMenuState {
@@ -45,8 +46,6 @@ export const TabBar: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
 
   const selectTab = useAppStore((s) => s.selectTab);
-  const closeTab = useAppStore((s) => s.closeTab);
-  const closeOtherTabs = useAppStore((s) => s.closeOtherTabs);
   const openNewTab = useAppStore((s) => s.openNewTab);
   const duplicateTab = useAppStore((s) => s.duplicateTab);
   const reorderTabs = useAppStore((s) => s.reorderTabs);
@@ -57,6 +56,7 @@ export const TabBar: React.FC = () => {
   const setTabTheme = useAppStore((s) => s.setTabTheme);
   const splitSpecificPane = useAppStore((s) => s.splitSpecificPane);
   const updateSettings = useAppStore((s) => s.updateSettings);
+  const setFontSize = useAppStore((s) => s.setFontSize);
   const setModal = useAppStore((s) => s.setModal);
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -71,6 +71,7 @@ export const TabBar: React.FC = () => {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameOriginalRef = useRef<string | null>(null);
 
   const ws = workspaces.find((w) => w.id === activeWorkspaceId);
   const tabs = ws?.tabs ?? [];
@@ -88,7 +89,19 @@ export const TabBar: React.FC = () => {
     setCtxMenu(null);
     setMenuOpen(false);
     setRenameText(currentDisplayTitle);
+    renameOriginalRef.current = currentDisplayTitle;
     setRenamingId(tabId);
+  };
+
+  const finishRenaming = (tabId: string, save: boolean) => {
+    // Clearing the original also stops the blur that follows Enter or Escape from saving.
+    const original = renameOriginalRef.current;
+    renameOriginalRef.current = null;
+    setRenamingId(null);
+    // An unchanged name keeps the tab following its current folder.
+    if (save && original !== null && renameText.trim() !== original) {
+      renameTab(tabId, renameText);
+    }
   };
 
   useEffect(() => {
@@ -143,22 +156,6 @@ export const TabBar: React.FC = () => {
     const left = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 10));
     const top = Math.max(8, Math.min(e.clientY + 4, window.innerHeight - estHeight - 10));
     setCtxMenu({ tabId, top, left });
-  };
-
-  const handleCloseTab = (tabId: string) => {
-    const tab = tabs.find((t) => t.tabId === tabId);
-    if (!tab) return;
-    const paneIds = collectPaneIds(tab.layout);
-    const hasRunning = paneIds.some((id) => panes[id]?.state === "running");
-    if (
-      settings.defaultClosePolicy === "alwaysConfirm" ||
-      (settings.defaultClosePolicy === "confirmIfActive" && hasRunning)
-    ) {
-      if (!window.confirm(`Close tab "${tab.title}" and terminate its active shell session(s)?`)) {
-        return;
-      }
-    }
-    void closeTab(tabId);
   };
 
   const ctxTab = ctxMenu ? tabs.find((t) => t.tabId === ctxMenu.tabId) ?? null : null;
@@ -226,7 +223,22 @@ export const TabBar: React.FC = () => {
                 setDragIndex(null);
               }}
               className={`tab-item ${isActive ? "active" : ""} ${isSleeping ? "sleeping" : ""}`}
+              tabIndex={0}
               onClick={() => selectTab(tab.tabId)}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  selectTab(tab.tabId);
+                }
+              }}
+              onMouseDown={(e) => {
+                // Middle click closes the tab, so keep it from starting auto-scroll.
+                if (e.button === 1) e.preventDefault();
+              }}
+              onAuxClick={(e) => {
+                if (e.button === 1) requestCloseTab(tab.tabId);
+              }}
               onContextMenu={(e) => openTabContextMenu(e, tab.tabId)}
               onDoubleClick={(e) => {
                 e.stopPropagation();
@@ -269,20 +281,14 @@ export const TabBar: React.FC = () => {
                   ref={renameInputRef}
                   value={renameText}
                   onChange={(e) => setRenameText(e.target.value)}
-                  onBlur={() => {
-                    renameTab(tab.tabId, renameText);
-                    setRenamingId(null);
-                  }}
+                  aria-label="Tab name"
+                  onBlur={() => finishRenaming(tab.tabId, true)}
                   onKeyDown={(e) => {
                     e.stopPropagation();
-                    if (e.key === "Enter") {
+                    if (e.key === "Enter" || e.key === "Escape") {
                       e.preventDefault();
-                      renameTab(tab.tabId, renameText);
-                      setRenamingId(null);
-                    }
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      setRenamingId(null);
+                      finishRenaming(tab.tabId, e.key === "Enter");
+                      focusActiveTerminal();
                     }
                   }}
                   onClick={(e) => e.stopPropagation()}
@@ -317,11 +323,11 @@ export const TabBar: React.FC = () => {
               {!tab.pinned && (
                 <button
                   className="tab-close"
-                  title="Close tab"
+                  title="Close tab (Ctrl+Shift+W)"
                   aria-label={`Close ${tab.title}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    handleCloseTab(tab.tabId);
+                    requestCloseTab(tab.tabId);
                   }}
                 >
                   <X size={12} />
@@ -337,7 +343,7 @@ export const TabBar: React.FC = () => {
         <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
           <button
             className="btn-icon"
-            title="New tab (default profile)"
+            title="New tab with default profile (Ctrl+Shift+T)"
             onClick={() => void openNewTab()}
           >
             <Plus size={14} />
@@ -617,11 +623,9 @@ export const TabBar: React.FC = () => {
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <button
                     className="btn-secondary"
-                    title="Decrease font size"
+                    title="Decrease font size (Ctrl+-)"
                     style={{ padding: "2px 6px" }}
-                    onClick={() =>
-                      void updateSettings({ fontSize: Math.max(10, settings.fontSize - 1) })
-                    }
+                    onClick={() => setFontSize(settings.fontSize - 1)}
                   >
                     <Minus size={11} />
                   </button>
@@ -630,11 +634,9 @@ export const TabBar: React.FC = () => {
                   </span>
                   <button
                     className="btn-secondary"
-                    title="Increase font size"
+                    title="Increase font size (Ctrl+=)"
                     style={{ padding: "2px 6px" }}
-                    onClick={() =>
-                      void updateSettings({ fontSize: Math.min(28, settings.fontSize + 1) })
-                    }
+                    onClick={() => setFontSize(settings.fontSize + 1)}
                   >
                     <Plus size={11} />
                   </button>
@@ -711,7 +713,7 @@ export const TabBar: React.FC = () => {
                   className="sidebar-item"
                   onClick={() => {
                     setCtxMenu(null);
-                    void closeOtherTabs(ctxTab.tabId);
+                    requestCloseOtherTabs(ctxTab.tabId);
                   }}
                 >
                   <span className="sidebar-item-main">
@@ -726,7 +728,7 @@ export const TabBar: React.FC = () => {
                   style={{ color: "var(--danger)" }}
                   onClick={() => {
                     setCtxMenu(null);
-                    handleCloseTab(ctxTab.tabId);
+                    requestCloseTab(ctxTab.tabId);
                   }}
                 >
                   <span className="sidebar-item-main">

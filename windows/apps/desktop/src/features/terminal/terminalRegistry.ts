@@ -5,6 +5,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { ipc } from "../../bridge/ipc";
 import type { AppSettings } from "../../bridge/types";
+import { matchAppShortcut } from "../../shortcuts";
 import {
   extractCommandFromLine,
   projectCommandBlocks,
@@ -593,6 +594,8 @@ export interface LiveTerminalEntry {
   lastCols: number;
   lastRows: number;
   resizeTimer: number | null;
+  /** Streams across output chunks so multi-byte characters split between them survive. */
+  decoder: TextDecoder;
   onMultilinePaste?: (text: string) => void;
   blocks: TrackedXtermBlock[];
   activeBlockId: string | null;
@@ -646,7 +649,6 @@ function appendPlainChunk(entry: LiveTerminalEntry, text: string): void {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 class TerminalRegistry {
   private entries = new Map<string, LiveTerminalEntry>();
@@ -688,7 +690,7 @@ class TerminalRegistry {
     this.settings = settings;
     const existing = this.entries.get(paneId);
     if (existing) {
-      existing.onMultilinePaste = onMultilinePaste;
+      if (onMultilinePaste) existing.onMultilinePaste = onMultilinePaste;
       if (themeId !== undefined && existing.themeId !== themeId) {
         this.applyPaneTheme(paneId, themeId, settings);
       }
@@ -750,6 +752,7 @@ class TerminalRegistry {
       lastCols: 120,
       lastRows: 30,
       resizeTimer: null,
+      decoder: new TextDecoder(),
       onMultilinePaste,
       blocks: [],
       activeBlockId: null,
@@ -774,20 +777,21 @@ class TerminalRegistry {
         if (sel) {
           void navigator.clipboard?.writeText(sel);
         }
-        return false;
-      }
-
-      if (ev.ctrlKey && ev.shiftKey && ev.code === "KeyV") {
-        void this.pasteFromClipboard(paneId);
+        ev.preventDefault();
         return false;
       }
 
       if (
-        (ev.ctrlKey && ev.shiftKey && (ev.code === "KeyP" || ev.code === "KeyF" || ev.code === "KeyD" || ev.code === "KeyZ" || ev.code === "KeyB" || ev.code === "KeyO")) ||
-        (ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.code === "KeyB")
+        (ev.ctrlKey && ev.shiftKey && ev.code === "KeyV") ||
+        (ev.shiftKey && !ev.ctrlKey && !ev.altKey && ev.code === "Insert")
       ) {
+        // Stop the browser from pasting as well, which would skip the multi-line check.
+        ev.preventDefault();
+        void this.pasteFromClipboard(paneId);
         return false;
       }
+
+      if (matchAppShortcut(ev)) return false;
 
       if (ev.ctrlKey && ev.shiftKey && ev.code === "ArrowUp") {
         this.jumpPreviousPrompt(paneId);
@@ -816,7 +820,7 @@ class TerminalRegistry {
       if (this.inputHandler) {
         this.inputHandler(paneId, bytes);
       } else if (entry.sessionId) {
-        void ipc.sessionsInput(entry.sessionId, bytes);
+        ipc.sessionsInput(entry.sessionId, bytes).catch(() => {});
       }
     });
 
@@ -829,7 +833,7 @@ class TerminalRegistry {
       if (this.inputHandler) {
         this.inputHandler(paneId, bytes);
       } else if (entry.sessionId) {
-        void ipc.sessionsInput(entry.sessionId, bytes);
+        ipc.sessionsInput(entry.sessionId, bytes).catch(() => {});
       }
     });
 
@@ -982,23 +986,33 @@ class TerminalRegistry {
     }
   }
 
-  bindSession(paneId: string, sessionId: string | null): void {
+  /** `launchSize` is the size the session was started with, so a later fit resizes it if needed. */
+  bindSession(
+    paneId: string,
+    sessionId: string | null,
+    launchSize?: { cols: number; rows: number },
+  ): void {
     const entry = this.entries.get(paneId);
-    if (entry) {
-      entry.sessionId = sessionId;
+    if (!entry) return;
+    entry.sessionId = sessionId;
+    if (launchSize) {
+      entry.lastCols = launchSize.cols;
+      entry.lastRows = launchSize.rows;
+    } else {
+      entry.decoder = new TextDecoder();
     }
   }
 
   writeOutput(paneId: string, sessionId: string, bytes: Uint8Array, endOffset: number): void {
     const entry = this.entries.get(paneId);
     if (!entry) {
-      void ipc.sessionsAck(sessionId, endOffset);
+      ipc.sessionsAck(sessionId, endOffset).catch(() => {});
       return;
     }
     if (bytes.length > 4) {
       this.bumpActivity(entry, bytes.length);
     }
-    const decoded = decoder.decode(bytes);
+    const decoded = entry.decoder.decode(bytes, { stream: true });
     appendPlainChunk(entry, decoded);
     if (this.onPortsDetected && bytes.length > 8) {
       const detected = extractListeningPorts(decoded);
@@ -1007,7 +1021,7 @@ class TerminalRegistry {
       }
     }
     entry.terminal.write(bytes, () => {
-      void ipc.sessionsAck(sessionId, endOffset);
+      ipc.sessionsAck(sessionId, endOffset).catch(() => {});
     });
   }
 
@@ -1383,7 +1397,7 @@ class TerminalRegistry {
     if (!entry || !entry.sessionId) return;
     const trimmed = commandText.replace(/[\r\n]+$/, "");
     if (!trimmed) return;
-    void ipc.sessionsInput(entry.sessionId, encoder.encode(`${trimmed}\r`));
+    ipc.sessionsInput(entry.sessionId, encoder.encode(`${trimmed}\r`)).catch(() => {});
   }
 
   fit(paneId: string): { cols: number; rows: number } {
@@ -1405,7 +1419,7 @@ class TerminalRegistry {
           const sid = entry.sessionId;
           entry.resizeTimer = window.setTimeout(() => {
             entry.resizeTimer = null;
-            void ipc.sessionsResize(sid, cols, rows);
+            ipc.sessionsResize(sid, cols, rows).catch(() => {});
           }, 40);
         }
       }
@@ -1442,10 +1456,15 @@ class TerminalRegistry {
     entry.terminal.paste(text);
   }
 
-  searchNext(paneId: string, query: string): boolean {
+  /** `incremental` keeps the current match while the query is being typed. */
+  searchNext(paneId: string, query: string, incremental = false): boolean {
     const entry = this.entries.get(paneId);
-    if (!entry || !query) return false;
-    return entry.searchAddon.findNext(query);
+    if (!entry) return false;
+    if (!query) {
+      entry.terminal.clearSelection();
+      return false;
+    }
+    return entry.searchAddon.findNext(query, { incremental });
   }
 
   searchPrevious(paneId: string, query: string): boolean {

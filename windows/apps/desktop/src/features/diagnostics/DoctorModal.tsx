@@ -8,13 +8,17 @@ export const DoctorModal: React.FC = () => {
   const setModal = useAppStore((s) => s.setModal);
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const load = async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await ipc.doctor(true);
       setReport(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -54,6 +58,12 @@ export const DoctorModal: React.FC = () => {
         </div>
 
         <div className="modal-body">
+          {error && (
+            <div className="alert-box warn" role="alert">
+              Could not run the checks: {error}
+            </div>
+          )}
+          {!report && loading && <div role="status">Running checks...</div>}
           {report && (
             <>
               <div className="stat-cards">

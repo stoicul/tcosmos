@@ -16,10 +16,13 @@ import { SettingsModal } from "./features/settings/SettingsModal";
 import { TerminalPane } from "./features/terminal/TerminalPane";
 import { collectPaneIds, findPaneLeaf } from "./features/workspaces/layoutTree";
 import { SplitTreeView } from "./features/workspaces/SplitTreeView";
-import { useAppStore } from "./stores/appStore";
+import { requestCloseTab } from "./features/workspaces/closeTabs";
+import { matchAppShortcut } from "./shortcuts";
+import { DEFAULT_SETTINGS, focusActiveTerminal, useAppStore } from "./stores/appStore";
 
 export const App: React.FC = () => {
   const bootstrap = useAppStore((s) => s.bootstrap);
+  const bootstrapError = useAppStore((s) => s.bootstrapError);
   const workspaces = useAppStore((s) => s.workspaces);
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
   const focusedPaneId = useAppStore((s) => s.focusedPaneId);
@@ -37,6 +40,8 @@ export const App: React.FC = () => {
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleFocusMode = useAppStore((s) => s.toggleFocusMode);
   const togglePaneZoom = useAppStore((s) => s.togglePaneZoom);
+  const cycleTab = useAppStore((s) => s.cycleTab);
+  const setFontSize = useAppStore((s) => s.setFontSize);
   const toggleTabBroadcast = useAppStore((s) => s.toggleTabBroadcast);
   const dismissFirstRunHint = useAppStore((s) => s.dismissFirstRunHint);
   const syncLiveCwdsAndPersist = useAppStore((s) => s.syncLiveCwdsAndPersist);
@@ -107,32 +112,58 @@ export const App: React.FC = () => {
   }, [syncLiveCwdsAndPersist, syncSubprocesses, sleepIdleTabsIfNeeded]);
 
   useEffect(() => {
+    const toggleModal = (kind: "commandPalette" | "expose") =>
+      setModal({ kind: modal.kind === kind ? "none" : kind });
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && e.code === "KeyP") {
-        e.preventDefault();
-        setModal(modal.kind === "commandPalette" ? { kind: "none" } : { kind: "commandPalette" });
-      } else if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyB") {
-        e.preventDefault();
-        toggleSidebar();
-      } else if (e.ctrlKey && e.shiftKey && e.code === "KeyD") {
-        e.preventDefault();
-        void duplicateTab();
-      } else if (e.ctrlKey && e.shiftKey && e.code === "KeyZ") {
-        e.preventDefault();
-        togglePaneZoom();
-      } else if (e.ctrlKey && e.shiftKey && e.code === "KeyB") {
-        e.preventDefault();
-        toggleTabBroadcast();
-      } else if (e.ctrlKey && e.shiftKey && e.code === "KeyO") {
-        e.preventDefault();
-        setModal(modal.kind === "expose" ? { kind: "none" } : { kind: "expose" });
-      } else if (e.key === "Escape" && modal.kind !== "none") {
+      if (e.key === "Escape" && modal.kind !== "none") {
         setModal({ kind: "none" });
+        return;
       }
+      const shortcut = matchAppShortcut(e);
+      // The focused pane handles its own search shortcut.
+      if (!shortcut || shortcut === "findInTerminal") return;
+      e.preventDefault();
+
+      if (shortcut === "commandPalette" || shortcut === "expose") {
+        toggleModal(shortcut);
+        return;
+      }
+      const { fontSize } = useAppStore.getState().settings;
+      if (shortcut === "toggleSidebar") toggleSidebar();
+      else if (shortcut === "fontLarger") setFontSize(fontSize + 1);
+      else if (shortcut === "fontSmaller") setFontSize(fontSize - 1);
+      else if (shortcut === "fontReset") setFontSize(DEFAULT_SETTINGS.fontSize);
+      if (modal.kind !== "none") return;
+
+      if (shortcut === "nextTab") cycleTab(1);
+      else if (shortcut === "previousTab") cycleTab(-1);
+      // Holding the keys down must not open or close a series of tabs.
+      if (e.repeat) return;
+      if (shortcut === "newTab") void openNewTab();
+      else if (shortcut === "closeTab") requestCloseTab();
+      else if (shortcut === "duplicateTab") void duplicateTab();
+      else if (shortcut === "togglePaneZoom") togglePaneZoom();
+      else if (shortcut === "toggleBroadcast") toggleTabBroadcast();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modal.kind, setModal, toggleSidebar, duplicateTab, togglePaneZoom, toggleTabBroadcast]);
+  }, [
+    modal.kind,
+    setModal,
+    toggleSidebar,
+    setFontSize,
+    cycleTab,
+    openNewTab,
+    duplicateTab,
+    togglePaneZoom,
+    toggleTabBroadcast,
+  ]);
+
+  // Hand the keyboard back to the terminal when a dialog closes.
+  useEffect(() => {
+    if (modal.kind === "none") focusActiveTerminal();
+  }, [modal.kind]);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
   const activeTab = activeWorkspace?.tabs.find((t) => t.tabId === activeWorkspace.activeTabId);
@@ -222,22 +253,20 @@ export const App: React.FC = () => {
               ) : (
                 <SplitTreeView key={activeTab.tabId} node={activeTab.layout} />
               )
-            ) : (
-              <div
-                style={{
-                  flex: 1,
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: 12,
-                  color: "var(--text-secondary)",
-                }}
-              >
+            ) : bootstrapError ? (
+              <div className="empty-state" role="alert">
                 <AppLogo size={44} />
-                <div style={{ fontSize: 16, fontWeight: 600, color: "var(--text-primary)" }}>
-                  No open terminal tabs
-                </div>
+                <div className="empty-state-title">Your saved workspaces could not be loaded</div>
+                <div className="mono empty-state-detail">{bootstrapError}</div>
+                <div>The saved files have not been changed, and nothing is saved until this is fixed.</div>
+                <button className="btn-primary" onClick={() => void bootstrap()}>
+                  Try Again
+                </button>
+              </div>
+            ) : (
+              <div className="empty-state">
+                <AppLogo size={44} />
+                <div className="empty-state-title">No open terminal tabs</div>
                 <div>Choose a native Windows shell from the sidebar or start your default shell.</div>
                 <button className="btn-primary" onClick={() => void openNewTab()}>
                   <Plus size={14} /> Open Default Shell

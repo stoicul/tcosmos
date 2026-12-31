@@ -5,7 +5,16 @@ Notable user-facing changes to **tCosmos**. Keep entries short, clean, and conci
 ## [Unreleased]
 
 ### Windows
-- *(None yet)*
+- Added shortcuts for new, close, next, and previous tab, and for terminal font size.
+- Added middle-click to close tabs, and a confirmation before closing other tabs.
+- Added a "No results" hint to terminal search, and double-click on a split divider to reset it.
+- New tabs and splits, and terminals behind a closed dialog, now get keyboard focus.
+- Split tabs now remember which pane was focused.
+- Fixed tabs that could not be closed, or restarted and sleeping panes wrongly shown as exited.
+- Fixed the multi-line paste confirmation never appearing, and pastes over 256 KB being lost.
+- Fixed saved workspaces being overwritten when they could not be loaded.
+- Corrupt settings and workspace files now recover from the previous saved copy.
+- Reduced UI stalls and disk writes from background polling and saving.
 
 ### macOS
 - *(None yet)*

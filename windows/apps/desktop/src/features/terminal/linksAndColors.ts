@@ -161,14 +161,8 @@ export function buildOpenHref(link: DetectedLinkMatch, cwd: string | null): stri
 
 export function openExternalLink(href: string): void {
   try {
-    const opened = window.open(href, "_blank", "noopener,noreferrer");
-    if (!opened) {
-      const a = document.createElement("a");
-      a.href = href;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      a.click();
-    }
+    // With "noopener" this returns null even on success, so the result says nothing.
+    window.open(href, "_blank", "noopener,noreferrer");
   } catch {
     // Ignore blocked popups
   }

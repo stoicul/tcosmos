@@ -70,7 +70,7 @@ export const Sidebar: React.FC = () => {
           </button>
           <button
             className="btn-icon"
-            title="New Default Shell Tab"
+            title="New Default Shell Tab (Ctrl+Shift+T)"
             onClick={() => void openNewTab()}
           >
             <Plus size={15} />
@@ -162,7 +162,10 @@ export const Sidebar: React.FC = () => {
               placeholder="Workspace name..."
               value={wsName}
               onChange={(e) => setWsName(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && void handleCreateWs()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleCreateWs();
+                if (e.key === "Escape") setAddingWs(false);
+              }}
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -197,7 +200,7 @@ export const Sidebar: React.FC = () => {
                     title="Delete workspace"
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (window.confirm(`Delete workspace "${ws.name}"?`)) {
+                      if (window.confirm(`Delete workspace "${ws.name}" and close its ${ws.tabs.length} tab(s)?`)) {
                         void deleteWorkspace(ws.id);
                       }
                     }}
